@@ -115,6 +115,36 @@ type SendWaiter = (
     Option<Box<dyn SendObserver>>,
 );
 
+/// The sender task's end of the job queue, which answers every job still
+/// queued when the task ends.
+///
+/// A closed channel keeps its queued jobs until the channel itself goes, and
+/// its sender lives in the socket, which the library's callers hold across
+/// [`NoiseSocket::await_send`]. So a job queued behind a teardown, which
+/// aborts the task, would never be answered and its caller would wait for
+/// good. This is an argument of the task's future, so it drops with the
+/// future however the task ends: its loop seeing the queue closed and empty,
+/// an abort ([`NoiseSocket::abort_sender`], the socket's own drop), or an
+/// executor dropping the task, polled or not. Its drop closes the queue, so
+/// nothing is queued after it, and drops every job still there, so each
+/// caller's [`NoiseSocket::await_send`] reads `channel_closed`, as it does for
+/// the jobs the task itself held when it ended.
+struct SendQueue(async_channel::Receiver<ObservedSendJob>);
+
+impl std::ops::Deref for SendQueue {
+    type Target = async_channel::Receiver<ObservedSendJob>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for SendQueue {
+    fn drop(&mut self) {
+        self.0.close();
+        while self.0.try_recv().is_ok() {}
+    }
+}
+
 /// Observer for plaintext frames sent over the wire before encryption.
 pub trait FrameTap: crate::sync_marker::MaybeSendSync + 'static {
     /// Whether the tap is currently active.
@@ -221,7 +251,7 @@ impl NoiseSocket {
             rt_clone,
             transport_clone,
             FrameEncoder::new(write_key),
-            send_job_rx,
+            SendQueue(send_job_rx),
             observers,
         )));
 
@@ -240,7 +270,7 @@ impl NoiseSocket {
         runtime: Arc<dyn Runtime>,
         transport: Arc<dyn Transport>,
         mut encoder: FrameEncoder,
-        send_job_rx: async_channel::Receiver<ObservedSendJob>,
+        send_job_rx: SendQueue,
         observers: SendObservers,
     ) {
         let SendObservers { stats, sent_frames } = observers;
@@ -545,6 +575,12 @@ impl NoiseSocket {
     }
 
     /// Stop the sender task now, without waiting for the last `Arc` to drop.
+    ///
+    /// A send enqueued from now on fails at once with `channel_closed`. Every
+    /// send still unanswered when the runtime drops the task's future (the
+    /// jobs the task had taken and those still queued) is answered
+    /// `channel_closed` then; one the task finishes first, in a poll already
+    /// running on another thread, keeps its own result.
     pub fn abort_sender(&self) {
         self.send_job_tx.close();
         self.sender_task_handle.abort();
@@ -580,6 +616,10 @@ impl NoiseSocket {
         }
     }
 }
+
+// WF30: a teardown answers every send job still queued.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mc_tests;
 
 #[cfg(test)]
 mod tests {
