@@ -518,6 +518,25 @@ impl ReceiveScope {
     }
 }
 
+/// The cache's recovery epoch ([`SignalStoreCache::recovery_epoch`]): the
+/// session and sender-key stores' recovery generations, which every lossy
+/// [`SignalStoreCache::clear`] bumps before it discards what the cache holds.
+///
+/// Sampled before the decision that a decrypt's stores rest on, it gates the
+/// two stores that can carry the decrypt's advance: its session checkout
+/// ([`SignalStoreCache::checkout_session_in`], whose key every later restore
+/// is checked against) and its sender-key store
+/// ([`SignalStoreCache::put_sender_key_in`]). Each is refused, under its
+/// store's lock and so in one order with the clear's discard, once a lossy
+/// clear has passed the epoch: a decrypt whose decision predates a lossy
+/// clear keeps nothing that the clear didn't drop.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryEpoch {
+    sessions: u64,
+    sender_keys: u64,
+}
+
 /// The receive a claim belongs to, unless it is `scope`'s own.
 fn foreign(
     receive: &Arc<ReceiveShared>,
@@ -1012,6 +1031,9 @@ pub struct SignalStoreCache {
     pub identity_continuity: IdentityContinuity,
     sender_keys: Mutex<SenderKeyStoreState>,
     sender_key_wire_gate: Arc<AtomicBool>,
+    /// The sessions' recovery generation's twin ([`RecoveryEpoch`]): every
+    /// lossy clear bumps both before it waits for the cache.
+    sender_key_recovery_generation: AtomicU64,
     /// Fast-path guard for the normally-empty pending distribution map. Warm
     /// group encrypts avoid a second sender-key mutex acquisition.
     has_pending_sender_key_distributions: AtomicBool,
@@ -1101,6 +1123,8 @@ enum CachedSessionCheckout {
     Present(SessionRecord, SessionCheckoutKey),
     /// Another receive holds the address: wait for it to settle, then retry.
     Claimed(Arc<ReceiveShared>),
+    /// A lossy clear passed the checkout's recovery epoch: nothing is pinned.
+    Refused,
 }
 
 /// A cold read's step: done, or held up by another receive's claim.
@@ -1122,9 +1146,13 @@ fn cached_checkout(
         CachedSessionCheckout::Absent(key) => ClaimWait::Done((None, key)),
         CachedSessionCheckout::Claimed(receive) => ClaimWait::Wait(receive),
         CachedSessionCheckout::Busy => anyhow::bail!("session is already checked out"),
+        CachedSessionCheckout::Refused => anyhow::bail!(REFUSED_CHECKOUT),
         CachedSessionCheckout::Missing(key) => return Ok(ControlFlow::Continue(key)),
     }))
 }
+
+/// Why a checkout under a passed [`RecoveryEpoch`] fails.
+const REFUSED_CHECKOUT: &str = "session checkout refused: a lossy clear passed its recovery epoch";
 
 /// A peek's answer from the cache; `None` when the address isn't cached.
 fn cached_peek(
@@ -1925,6 +1953,7 @@ impl SignalStoreCache {
             identities: Mutex::new(ByteStoreState::new()),
             identity_continuity: IdentityContinuity::default(),
             sender_keys: Mutex::new(sender_keys),
+            sender_key_recovery_generation: AtomicU64::new(0),
             has_pending_sender_key_distributions: AtomicBool::new(false),
             sender_key_locks: Mutex::new(HashMap::new()),
             settlements: Arc::new(ReceiveSettlements::default()),
@@ -1948,6 +1977,54 @@ impl SignalStoreCache {
                 runtime,
             }),
         }
+    }
+
+    /// The cache's current [`RecoveryEpoch`], for a decrypt's stores
+    /// ([`Self::checkout_session_in`], [`Self::put_sender_key_in`]), which
+    /// refuse it once a lossy clear has passed it. `Acquire`: sampled before
+    /// the decision those stores rest on, an epoch that a clear's bump hasn't
+    /// reached yet comes with a view from before everything the clearing task
+    /// did ahead of that bump.
+    #[doc(hidden)]
+    pub fn recovery_epoch(&self) -> RecoveryEpoch {
+        RecoveryEpoch {
+            sessions: self.session_recovery_generation.load(Ordering::Acquire),
+            sender_keys: self.sender_key_recovery_generation.load(Ordering::Acquire),
+        }
+    }
+
+    /// Whether a lossy clear passed `epoch` for the sessions; read under the
+    /// sessions lock. A clear bumps the generation before it takes that lock
+    /// to discard, so a checkout this lets through is either dropped by that
+    /// discard or refused at its restore by the generation its key carries.
+    fn session_epoch_passed(&self, epoch: Option<RecoveryEpoch>) -> bool {
+        epoch.is_some_and(|epoch| {
+            epoch.sessions != self.session_recovery_generation.load(Ordering::Acquire)
+        })
+    }
+
+    /// [`Self::session_epoch_passed`] for the sender keys; read under their
+    /// lock, so a store this lets through is dropped by the clear's discard if
+    /// it comes first.
+    fn sender_key_epoch_passed(&self, epoch: Option<RecoveryEpoch>) -> bool {
+        epoch.is_some_and(|epoch| {
+            epoch.sender_keys != self.sender_key_recovery_generation.load(Ordering::Acquire)
+        })
+    }
+
+    /// A checkout of `key` under `scope`, refused when a lossy clear passed
+    /// `epoch` ([`Self::checkout_session_in`]); called with the sessions lock.
+    fn checkout_in_epoch(
+        &self,
+        state: &mut SessionStoreState,
+        key: &str,
+        scope: Option<&ReceiveScope>,
+        epoch: Option<RecoveryEpoch>,
+    ) -> CachedSessionCheckout {
+        if self.session_epoch_passed(epoch) {
+            return CachedSessionCheckout::Refused;
+        }
+        state.checkout(key, scope)
     }
 
     fn pending_session_restores(&self) -> SyncMutexGuard<'_, Vec<PendingSessionRestore>> {
@@ -2365,22 +2442,27 @@ impl SignalStoreCache {
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
     ) -> Result<(Option<SessionRecord>, SessionCheckoutKey)> {
-        self.checkout_session_in(address, backend, None).await
+        self.checkout_session_in(address, backend, None, None).await
     }
 
-    /// [`Self::checkout_session`] for a store under a live receive's `scope`:
-    /// an address that receive holds is checked out at once (its next decrypt),
-    /// one another receive holds once that receive has settled.
+    /// [`Self::checkout_session`] for a decrypt's store. Under a live
+    /// receive's `scope` an address that receive holds is checked out at once
+    /// (its next decrypt), one another receive holds once that receive has
+    /// settled. Under `epoch` ([`Self::recovery_epoch`], sampled before the
+    /// decrypt's decision) the checkout is refused, pinning nothing, once a
+    /// lossy clear has passed it; a checkout it lets through carries a key that
+    /// every later lossy clear refuses at the restore.
     #[doc(hidden)]
     pub async fn checkout_session_in(
         &self,
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
         scope: Option<&ReceiveScope>,
+        epoch: Option<RecoveryEpoch>,
     ) -> Result<(Option<SessionRecord>, SessionCheckoutKey)> {
         loop {
             match self
-                .checkout_session_once(address.as_str(), backend, scope)
+                .checkout_session_once(address.as_str(), backend, scope, epoch)
                 .await?
             {
                 ClaimWait::Done(checkout) => return Ok(checkout),
@@ -2394,11 +2476,14 @@ impl SignalStoreCache {
         key: &str,
         backend: &dyn SignalStore,
         scope: Option<&ReceiveScope>,
+        epoch: Option<RecoveryEpoch>,
     ) -> Result<ClaimWait<(Option<SessionRecord>, SessionCheckoutKey)>> {
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
                 let mut state = self.lock_sessions().await;
-                if let ControlFlow::Break(answer) = cached_checkout(state.checkout(key, scope))? {
+                if let ControlFlow::Break(answer) =
+                    cached_checkout(self.checkout_in_epoch(&mut state, key, scope, epoch))?
+                {
                     return Ok(answer);
                 }
                 (state.incarnation, state.cache.removal_seq())
@@ -2406,10 +2491,11 @@ impl SignalStoreCache {
             // Backend I/O outside the lock
             let backend_result = backend.get_session(key).await?;
             let mut state = self.lock_sessions().await;
-            let checkout = match cached_checkout(state.checkout(key, scope))? {
-                ControlFlow::Break(answer) => return Ok(answer),
-                ControlFlow::Continue(checkout) => checkout,
-            };
+            let checkout =
+                match cached_checkout(self.checkout_in_epoch(&mut state, key, scope, epoch))? {
+                    ControlFlow::Break(answer) => return Ok(answer),
+                    ControlFlow::Continue(checkout) => checkout,
+                };
             // See `UserIndexedCache::removal_seq`: absence alone cannot rule
             // out a newer record written and dropped behind us, whose chain
             // index this checkout would then rewind past.
@@ -2426,7 +2512,8 @@ impl SignalStoreCache {
 
         // Repeatedly raced. Read under the lock, which cannot be raced at all.
         let mut state = self.lock_sessions().await;
-        let checkout = match cached_checkout(state.checkout(key, scope))? {
+        let checkout = match cached_checkout(self.checkout_in_epoch(&mut state, key, scope, epoch))?
+        {
             ControlFlow::Break(answer) => return Ok(answer),
             ControlFlow::Continue(checkout) => checkout,
         };
@@ -2467,25 +2554,28 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
     ) -> Option<Result<(Option<SessionRecord>, SessionCheckoutKey)>> {
-        self.try_checkout_session_in(address, None)
+        self.try_checkout_session_in(address, None, None)
     }
 
-    /// [`Self::try_checkout_session`] under a live receive's `scope`
-    /// ([`Self::checkout_session_in`]); an address another receive holds is
-    /// left to the async path, which waits for it.
+    /// [`Self::try_checkout_session`] for a decrypt's store
+    /// ([`Self::checkout_session_in`]: `scope` and `epoch` as there); an
+    /// address another receive holds is left to the async path, which waits
+    /// for it.
     #[doc(hidden)]
     pub fn try_checkout_session_in(
         &self,
         address: &ProtocolAddress,
         scope: Option<&ReceiveScope>,
+        epoch: Option<RecoveryEpoch>,
     ) -> Option<Result<(Option<SessionRecord>, SessionCheckoutKey)>> {
         let mut state = self.try_lock_sessions()?;
-        match state.checkout(address.as_str(), scope) {
+        match self.checkout_in_epoch(&mut state, address.as_str(), scope, epoch) {
             CachedSessionCheckout::Present(record, checkout) => Some(Ok((Some(record), checkout))),
             CachedSessionCheckout::Absent(checkout) => Some(Ok((None, checkout))),
             CachedSessionCheckout::Busy => {
                 Some(Err(anyhow::anyhow!("session is already checked out")))
             }
+            CachedSessionCheckout::Refused => Some(Err(anyhow::anyhow!(REFUSED_CHECKOUT))),
             CachedSessionCheckout::Missing(_) | CachedSessionCheckout::Claimed(_) => None,
         }
     }
@@ -3514,24 +3604,33 @@ impl SignalStoreCache {
     /// Store a sender-key record. A chain a live receive holds is written once
     /// that receive has settled.
     pub async fn put_sender_key(&self, name: &SenderKeyName, record: SenderKeyRecord) {
-        self.put_sender_key_in(name, record, None).await;
+        // With no epoch nothing refuses it.
+        let _ = self.put_sender_key_in(name, record, None, None).await;
     }
 
-    /// [`Self::put_sender_key`] under a live receive's `scope` (a decrypt's
-    /// next iteration, a distribution its plaintext carried): the chain becomes
-    /// that receive's claim ([`LiveReceiveHold`]), what it held kept as the
-    /// prior. Callers hold the chain's lock ([`Self::sender_key_lock`]) unless
-    /// the receive already holds the chain ([`Self::sender_key_held_by`]), so
-    /// a claim is only ever made under the chain's lock.
+    /// [`Self::put_sender_key`] for a decrypt's store (its next iteration, a
+    /// distribution its plaintext carried). Under a live receive's `scope` the
+    /// chain becomes that receive's claim ([`LiveReceiveHold`]), what it held
+    /// kept as the prior. Callers hold the chain's lock
+    /// ([`Self::sender_key_lock`]) unless the receive already holds the chain
+    /// ([`Self::sender_key_held_by`]), so a claim is only ever made under the
+    /// chain's lock. Under `epoch` ([`Self::recovery_epoch`], sampled before
+    /// the decrypt's decision) nothing is stored once a lossy clear has passed
+    /// it, and this returns `false`.
     #[doc(hidden)]
+    #[must_use = "a refused store keeps nothing of the record"]
     pub async fn put_sender_key_in(
         &self,
         name: &SenderKeyName,
         record: SenderKeyRecord,
         scope: Option<&ReceiveScope>,
-    ) {
+        epoch: Option<RecoveryEpoch>,
+    ) -> bool {
         loop {
             let mut state = self.lock_sender_keys().await;
+            if self.sender_key_epoch_passed(epoch) {
+                return false;
+            }
             if let Some(receive) = state.claim_conflict(name.cache_key(), scope) {
                 drop(state);
                 receive.wait_settled(name.cache_key()).await;
@@ -3539,7 +3638,7 @@ impl SignalStoreCache {
             }
             state.put_in(name.cache_key(), record, scope);
             state.evict_if_needed(self.max_entries);
-            return;
+            return true;
         }
     }
 
@@ -4238,7 +4337,11 @@ impl SignalStoreCache {
 
     async fn clear_with_incarnation(&self, incarnation: StoreIncarnation) {
         let _identity_change = self.identity_continuity.changing([]);
+        // Both before any wait: from here a checkout or a sender-key store
+        // under an epoch sampled before them is refused (`RecoveryEpoch`).
         self.session_recovery_generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.sender_key_recovery_generation
             .fetch_add(1, Ordering::AcqRel);
         let _flush_guard = self.flush_lock.lock().await;
         {

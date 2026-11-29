@@ -331,7 +331,11 @@ impl Client {
     /// plaintexts are journaled (`message::live_receive`): a live stanza's,
     /// one whose permit came back from a suspension after the drain ended,
     /// one that outlived its connection's teardown. Without a permit nothing
-    /// is covered.
+    /// is covered. A teardown whose settle times out on the pool's quiescence
+    /// clears the cache lossily and retires the pool without it; a decrypt
+    /// decided covered before that stores under the cache's recovery epoch
+    /// sampled ahead of the decision, which the cache refuses after the clear
+    /// (`message::receive`'s `decrypt_epoch`).
     pub(crate) fn drain_covers(
         &self,
         permit: Option<&MessagePermit>,

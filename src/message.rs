@@ -236,8 +236,10 @@ enum MigrationDecryptResult {
     NotDecrypted(Option<EncDecryptFailureReason>, Option<RetryReason>),
     /// Not attempted: an earlier `<enc>` of the batch holds the sender's
     /// session for its live receive (`live_receive`), which the migration
-    /// would wait for. The caller leaves this `<enc>` and the rest to the
-    /// redelivery.
+    /// would wait for; or the cache refused the retry decrypt's store, a
+    /// lossy clear having passed the recovery epoch it decided under
+    /// (`SignalProtocolStoreAdapter::take_store_refusal`). The caller leaves
+    /// this `<enc>` and the rest to the redelivery.
     Deferred,
 }
 
@@ -674,6 +676,9 @@ struct DeferredPlaintext {
     /// Its share of the live receive that decrypted it, if one holds the
     /// advance (`live_receive`).
     journal: Option<Arc<live_receive::JournalObligation>>,
+    /// The recovery epoch its decrypt's coverage decision sampled, for what
+    /// its handling stores (a sender-key distribution it carries).
+    epoch: Option<wacore::store::signal_cache::RecoveryEpoch>,
 }
 
 fn should_process_skmsg_after_session(

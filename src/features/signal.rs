@@ -315,8 +315,14 @@ impl<'a> Signal<'a> {
         sender_jid: &Jid,
         distribution: &[u8],
     ) -> Result<(), SignalError> {
-        self.process_sender_key_distribution_cached(group_jid, sender_jid, distribution, None)
-            .await?;
+        self.process_sender_key_distribution_cached(
+            group_jid,
+            sender_jid,
+            distribution,
+            None,
+            None,
+        )
+        .await?;
         self.client.flush_signal_cache_batch_safe().await?;
         Ok(())
     }
@@ -325,18 +331,26 @@ impl<'a> Signal<'a> {
     /// commit owns the batched durability flush. Under a live receive's
     /// `receive` scope (the plaintext that carried the distribution), the
     /// chain is stored held by that receive until its plaintexts are
-    /// journaled (`LiveReceiveHold`).
+    /// journaled (`LiveReceiveHold`). Under `epoch`, the recovery epoch of the
+    /// decrypt that produced that plaintext, the chain's store is refused once
+    /// a lossy clear has passed it (the error is then the store adapter's
+    /// refusal, `RefusedStore`).
     pub(crate) async fn process_sender_key_distribution_cached(
         &self,
         group_jid: &Jid,
         sender_jid: &Jid,
         distribution: &[u8],
         receive: Option<&ReceiveScope>,
+        epoch: Option<wacore::store::signal_cache::RecoveryEpoch>,
     ) -> Result<(), SignalError> {
         let distribution = decode_sender_key_distribution(distribution)?;
         let sender_address = sender_jid.to_protocol_address();
         let sender_key_name = make_sender_key_name(group_jid, &sender_address);
-        let mut store = self.client.sender_key_adapter().receiving(receive.cloned());
+        let mut store = self
+            .client
+            .sender_key_adapter()
+            .receiving(receive.cloned())
+            .under_epoch(epoch);
         // A chain the receive already holds (its own `<enc>` decrypted it)
         // takes no chain lock: nothing else reaches the chain until the
         // receive settles, and the lock may be held by a decrypt that waits

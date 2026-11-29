@@ -22,14 +22,24 @@
 //! a commit that carries no checkout key. Every wait is on an event: the parked
 //! write's arrival, a parked stanza's announcement, the delivery's end, the
 //! hook's commit.
+//!
+//! WF33, at the end: a drain decrypt that a teardown's timed-out settle
+//! overtakes between its coverage decision and its stores keeps nothing (the
+//! cache refuses its stores under the recovery epoch it sampled before the
+//! decision), and a refused store, that or a stale checkout's restore, is an
+//! interruption: nothing reports the stanza undecryptable or answers it, on the
+//! next connection's socket or anywhere, and the redelivery decrypts again. The
+//! settle's timeout runs on the test's paused clock.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::client::Client;
+use crate::flush_scope::DrainOutcome;
 use crate::store::release::tests::ProbeBackend;
 use crate::store::signal_adapter::SignalProtocolStoreAdapter;
-use crate::types::durability_hook::{InboundDurabilityHook, InboundMessage};
+use crate::transport::mock::CapturingMockTransport;
+use crate::types::durability_hook::{InboundDurabilityHook, InboundMessage, UndecryptableCause};
 use wacore::libsignal::protocol::{
     CiphertextMessage, GenericSignedPreKey as _, IdentityKey, KeyPair, PreKeyBundle, PreKeyRecord,
     PreKeyStore as _, ProtocolAddress, SessionCheckoutStoreResult, SessionRecord,
@@ -61,10 +71,12 @@ fn jid(text: &str) -> Jid {
     text.parse().expect("a JID")
 }
 
-/// The ids of the messages the hook committed, in commit order.
+/// The ids of the messages the hook committed, in commit order, and of those
+/// reported to it undecryptable.
 #[derive(Default)]
 struct Hook {
     committed: Mutex<Vec<String>>,
+    undecryptable: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -80,6 +92,16 @@ impl InboundDurabilityHook for Hook {
             .extend(batch.iter().map(|item| item.info.id.to_string()));
         Ok(())
     }
+
+    async fn on_undecryptable(
+        &self,
+        _client: Arc<Client>,
+        info: &wacore::types::message::MessageInfo,
+        _cause: UndecryptableCause,
+    ) -> anyhow::Result<()> {
+        self.undecryptable.lock().unwrap().push(info.id.to_string());
+        Ok(())
+    }
 }
 
 impl Hook {
@@ -90,6 +112,14 @@ impl Hook {
             .iter()
             .filter(|committed| *committed == id)
             .count()
+    }
+
+    fn reported_undecryptable(&self, id: &str) -> bool {
+        self.undecryptable
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|reported| reported == id)
     }
 }
 
@@ -112,13 +142,19 @@ impl Process {
     /// over a capturing transport, in live mode, with the hook registered,
     /// its device saved (the next process loads it).
     async fn on(store: &Arc<InMemoryBackend>) -> Self {
+        Self::parking(store, JOURNAL_ROW).await
+    }
+
+    /// [`Self::on`], with the probe parking the store's `method` instead of
+    /// the journal-row write (which it still refuses on request).
+    async fn parking(store: &Arc<InMemoryBackend>, method: &'static str) -> Self {
         let (mut probe, _) = ProbeBackend::new();
         probe.backend = store.clone();
         let park = Arc::new(AtomicBool::new(false));
         let refuse = Arc::new(AtomicBool::new(false));
         let (parked_tx, parked) = async_channel::unbounded();
         let (release, release_rx) = async_channel::unbounded();
-        probe.gate_method = JOURNAL_ROW;
+        probe.gate_method = method;
         probe.gate_enabled = Some(park.clone());
         probe.entered = Some(parked_tx);
         probe.gate = Some(release_rx);
@@ -130,15 +166,7 @@ impl Process {
             .set(hook.clone())
             .ok()
             .expect("no hook yet");
-        let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
-        let socket = crate::socket::NoiseSocket::new(
-            Arc::new(crate::runtime_impl::TokioRuntime),
-            transport,
-            wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
-            wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
-        );
-        *client.noise_socket.lock().unwrap() = Some(Arc::new(socket));
-        client.set_connected_for_test(true);
+        connect(&client);
         client
             .persistence_manager
             .process_command(DeviceCommand::SetId(Some(own_device())))
@@ -156,6 +184,12 @@ impl Process {
             release,
             refuse,
         }
+    }
+
+    /// The next connection's socket, as a reconnect installs it; its
+    /// transport records what is written to it.
+    fn reconnect(&self) -> Arc<CapturingMockTransport> {
+        connect(&self.client)
     }
 
     /// The stanza, received to its end.
@@ -196,10 +230,24 @@ impl Process {
             self.client
                 .teardown_inbound_commits_bounded(std::time::Duration::from_secs(3600))
                 .await,
-            crate::flush_scope::DrainOutcome::Completed,
+            DrainOutcome::Completed,
             "the teardown's settle flushed"
         );
     }
+}
+
+/// Connects `client` over a capturing transport, which it returns.
+fn connect(client: &Client) -> Arc<CapturingMockTransport> {
+    let transport = Arc::new(CapturingMockTransport::new());
+    let socket = crate::socket::NoiseSocket::new(
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        transport.clone(),
+        wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
+        wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
+    );
+    *client.noise_socket.lock().unwrap() = Some(Arc::new(socket));
+    client.set_connected_for_test(true);
+    transport
 }
 
 /// The peer, a client of its own holding its side of the sessions.
@@ -757,5 +805,169 @@ async fn a_keyless_store_under_a_receives_scope_is_refused() {
             .expect("the cache reads the address")
             .is_none(),
         "nothing was stored for the address"
+    );
+}
+
+// WF33: a store whose decision predates a lossy clear keeps nothing, and a
+// refused store is an interruption.
+
+/// During the drain a stanza decides that the drain covers its decrypt and
+/// parks before its stores; a teardown times its settle out on the stanza's
+/// permit (the test's paused clock), clears the cache lossily and installs the
+/// next connection's drain. The stanza then decrypts under the recovery epoch
+/// it sampled before its decision, which the clear has passed, so the cache
+/// refuses its store: it keeps nothing, and it is an interruption, reported
+/// to nobody as undecryptable and answered on no socket. The next
+/// connection's drain flush leaves the ratchet as it was before the message,
+/// and the redelivery decrypts again and commits once. At the pin the decrypt
+/// stored its advance after the clear, unheld, that flush wrote it before the
+/// stanza's plaintext reached a batch, and the redelivery decrypted as a
+/// duplicate acknowledged with nothing committed.
+async fn drain_decrypt_across_a_timed_out_settle(ratchet: Ratchet) {
+    let store = Arc::new(InMemoryBackend::new());
+    let (process, mut alice, settled) = settled(&store, ratchet).await;
+    let m = ratchet.message(&mut alice, "WF33-SETTLE").await;
+    let client = &process.client;
+    client.enter_drain_mode_for_tests();
+    let decision = client.inbound_commit_batch.decision_pause();
+    decision.arm();
+    let retention = &client.inbound_commit_batch.live_retention;
+    retention.pause_stage.store(true, Ordering::Release);
+    let mut delivery = tokio::spawn({
+        let client = client.clone();
+        let node = crate::test_utils::node_to_owned_ref(&m);
+        async move { client.handle_incoming_message(node).await }
+    });
+    decision.reached().await;
+    assert_eq!(
+        client.cleanup_connection_state().await,
+        DrainOutcome::TimedOut,
+        "the settle times out on the stanza's permit"
+    );
+    assert!(
+        client.inbound_commit_batch.is_active(),
+        "the next connection drains"
+    );
+    let next_socket = process.reconnect();
+    decision.release();
+    // Refused, the delivery ends; at the pin the stanza decrypted, and parks
+    // with its plaintext not yet enqueued.
+    let ended = tokio::select! {
+        () = retention.stage_ready.notified() => false,
+        ended = &mut delivery => {
+            ended.expect("the delivery ends");
+            true
+        }
+    };
+    client
+        .flush_signal_cache_batch_safe()
+        .await
+        .expect("the next drain's flush");
+    assert_eq!(
+        ratchet.stored(&store, &alice).await,
+        Some(settled),
+        "the next drain's flush wrote nothing of the message"
+    );
+    assert!(ended, "the refused stanza's delivery ended");
+    assert!(
+        !process.hook.reported_undecryptable("WF33-SETTLE"),
+        "a refusal is not reported undecryptable"
+    );
+    assert_eq!(process.hook.times("WF33-SETTLE"), 0, "nothing committed");
+    let next = Process::on(&store).await;
+    next.receive(&m).await;
+    assert_eq!(
+        next.hook.times("WF33-SETTLE"),
+        1,
+        "the redelivery decrypts again and commits the message once"
+    );
+    assert_eq!(
+        next_socket.sent_count(),
+        0,
+        "nothing answered the stanza on the next connection's socket"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_session_decrypt_across_a_timed_out_settle_keeps_nothing() {
+    drain_decrypt_across_a_timed_out_settle(Ratchet::Session).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_group_decrypt_across_a_timed_out_settle_keeps_nothing() {
+    drain_decrypt_across_a_timed_out_settle(Ratchet::SenderKey).await;
+}
+
+/// During the drain a stanza has alice's session checked out for its decrypt,
+/// which waits on the store for alice's identity (out of the cache, nothing
+/// lost), when a teardown times its settle out on the stanza's permit and
+/// clears the cache: the cache refuses the checkout's restore, whose key the
+/// clear made stale. The decrypt kept nothing, and it is an interruption:
+/// nothing reports the stanza undecryptable or nacks it, on the next
+/// connection's socket or anywhere, and the redelivery decrypts again and
+/// commits once. At the pin (and upstream) the refusal fell through to the
+/// receive path's catch-all, which reported the message undecryptable to the
+/// hook and nacked it `UnhandledError` on whatever socket was current, the
+/// next connection's here.
+#[tokio::test(start_paused = true)]
+async fn a_restore_the_cache_refuses_is_an_interruption() {
+    let store = Arc::new(InMemoryBackend::new());
+    let process = Process::parking(&store, "load_identity").await;
+    let mut alice = Peer::new(&process.client, ALICE, 31_001).await;
+    process
+        .receive(&Ratchet::Session.setup(&mut alice).await)
+        .await;
+    assert_eq!(process.hook.times("WF31-SETUP"), 1);
+    let client = &process.client;
+    client
+        .flush_signal_cache()
+        .await
+        .expect("the setup flushed");
+    client.signal_cache.clear_after_flush().await;
+    let m = alice.text("WF33-STALE").await;
+    client.enter_drain_mode_for_tests();
+    process.park.store(true, Ordering::SeqCst);
+    let delivery = tokio::spawn({
+        let client = client.clone();
+        let node = crate::test_utils::node_to_owned_ref(&m);
+        async move { client.handle_incoming_message(node).await }
+    });
+    process
+        .parked
+        .recv()
+        .await
+        .expect("the decrypt's identity read parks");
+    assert!(
+        matches!(
+            client.signal_cache.try_checkout_session(&alice.address),
+            Some(Err(_))
+        ),
+        "the decrypt has alice's session checked out"
+    );
+    assert_eq!(
+        client.cleanup_connection_state().await,
+        DrainOutcome::TimedOut,
+        "the settle times out on the stanza's permit"
+    );
+    let next_socket = process.reconnect();
+    process.park.store(false, Ordering::SeqCst);
+    process.release.send(()).await.unwrap();
+    delivery.await.expect("the delivery ends");
+    assert!(
+        !process.hook.reported_undecryptable("WF33-STALE"),
+        "a refused restore is not reported undecryptable"
+    );
+    assert_eq!(process.hook.times("WF33-STALE"), 0, "nothing committed");
+    let next = Process::on(&store).await;
+    next.receive(&m).await;
+    assert_eq!(
+        next.hook.times("WF33-STALE"),
+        1,
+        "the redelivery decrypts again and commits the message once"
+    );
+    assert_eq!(
+        next_socket.sent_count(),
+        0,
+        "nothing answered the stanza on the next connection's socket"
     );
 }

@@ -6,6 +6,7 @@ use crate::types::durability_hook::{
     UndecryptableCause, UndecryptableFailure, UndecryptableRecovery,
 };
 use smallvec::SmallVec;
+use wacore::store::signal_cache::RecoveryEpoch;
 use wacore::telemetry::LiveAdmissionRefusal;
 use wacore_binary::diagnostics::{ObservedId, ProtocolText};
 use wacore_binary::jid::ObservedJid;
@@ -157,6 +158,12 @@ pub(super) struct PlaintextSlot<'a> {
     /// The plaintext's share of the live receive that decrypted it
     /// (`live_receive`): discharged once it is journaled or needs no journal.
     pub journal: Option<Arc<live_receive::JournalObligation>>,
+    /// The recovery epoch its decrypt's coverage decision sampled
+    /// ([`hold_uncovered_session_decrypt`]), under which what its handling
+    /// stores (a sender-key distribution it carries) is refused once a lossy
+    /// clear has passed it; none for a plaintext no decrypt of this delivery
+    /// produced.
+    pub epoch: Option<RecoveryEpoch>,
 }
 
 #[inline(never)]
@@ -175,7 +182,10 @@ fn defer_plaintext(
     padding_version: u8,
     enc_index: usize,
     annotations: EncNodeAnnotations<'_>,
-    receive: Option<&live_receive::LiveReceivePhase>,
+    (receive, epoch): (
+        Option<&live_receive::LiveReceivePhase>,
+        Option<RecoveryEpoch>,
+    ),
 ) {
     deferred.push(DeferredPlaintext {
         enc_type,
@@ -185,6 +195,7 @@ fn defer_plaintext(
         state: annotations.state.map(str::to_owned),
         session_type: annotations.session_type.map(str::to_owned),
         journal: receive.map(live_receive::LiveReceivePhase::expect_journal),
+        epoch,
     });
 }
 
@@ -206,6 +217,9 @@ fn uncovered_receive_phase(
 /// the phase's scope from then on. Decided per decrypt, from the permit held
 /// then, because a batch can lose its drain cover midway: the identity
 /// recovery suspends the permit, and the drain can end before it comes back.
+///
+/// The cache's recovery epoch is sampled first, and the decrypt's checkout and
+/// sender-key stores are made under it ([`decrypt_epoch`]).
 fn hold_uncovered_session_decrypt(
     client: &Client,
     receive: &mut Option<live_receive::LiveReceivePhase>,
@@ -213,12 +227,49 @@ fn hold_uncovered_session_decrypt(
     permit: Option<&MessagePermit>,
     lane_generation: u64,
 ) {
+    let epoch = decrypt_epoch(client);
     if receive.is_none()
         && let Some(phase) = uncovered_receive_phase(client, permit, lane_generation)
     {
         adapter.set_receive(Some(phase.scope()));
         *receive = Some(phase);
     }
+    adapter.set_epoch(epoch);
+}
+
+/// The cache's recovery epoch, sampled before a decrypt's coverage decision
+/// (`Client::drain_covers`), for the decrypt's stores, which the cache refuses
+/// once a lossy clear has passed it.
+///
+/// The drain's batch rule covers a decrypt only while the settle of a teardown
+/// can take its pool's whole quiescence before it flushes or retires the pool.
+/// When the settle times out, the teardown clears the cache, lossily, and
+/// installs the next pool without that quiescence, so a decrypt covered when
+/// it was decided could store its advance after the clear, unheld, and a
+/// flush of the next connection's drain could write it before its plaintext
+/// reached a batch. Every lossy clear comes after a connection-generation bump
+/// that ends that cover (a teardown's clears after its own bump, a connect's
+/// after the teardown it follows), and its bumps of the epoch come after that,
+/// while the decision reads the connection's generation after this epoch,
+/// both with `Acquire`: a decision that found the drain covering the decrypt
+/// holds an epoch from before any such clear, so whatever the decrypt stores
+/// after that clear is refused under the store's lock, and the decrypt is an
+/// interruption (`SignalProtocolStoreAdapter::take_store_refusal`). A held
+/// decrypt (a retired connection's) under a passed epoch is refused the same
+/// way, which only replaces keeping nothing with storing nothing.
+fn decrypt_epoch(client: &Client) -> RecoveryEpoch {
+    client.signal_cache.recovery_epoch()
+}
+
+/// Whether a plaintext's handling failed on the cache's refusal of a store it
+/// made under its decrypt's recovery epoch (a sender-key distribution it
+/// carries; `SignalProtocolStoreAdapter::take_store_refusal`).
+fn is_refused_plaintext(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::features::SignalError>(),
+        Some(crate::features::SignalError::Protocol(error))
+            if crate::store::signal_adapter::is_refused_store(error)
+    )
 }
 
 #[derive(Default)]
@@ -1246,8 +1297,14 @@ impl Client {
                     )
                     .await
                 {
-                    Ok(()) => {
+                    Ok(false) => {
                         // Processed successfully or handled errors (e.g. sent retry receipt)
+                    }
+                    Ok(true) => {
+                        // A refused store interrupted it: what's left of the
+                        // stanza is the redelivery's, and nothing answers it.
+                        self.report_stanza_not_attempted(&info, &[], &[], &bot_payloads);
+                        return;
                     }
                     Err(e) => {
                         log::warn!(
@@ -1519,7 +1576,8 @@ impl Client {
             .recovery_deferred
             .then(|| live_retention::ReceiptScope::withheld(info));
 
-        for DeferredPlaintext {
+        let mut deferred = deferred.into_iter();
+        while let Some(DeferredPlaintext {
             enc_type,
             plaintext,
             padding_version,
@@ -1527,7 +1585,8 @@ impl Client {
             state,
             session_type,
             journal,
-        } in deferred
+            epoch,
+        }) = deferred.next()
         {
             match self
                 .handle_decrypted_plaintext_in_scope(
@@ -1543,6 +1602,7 @@ impl Client {
                         producer: stanza_origin,
                         receipt: prefix_receipt.clone(),
                         journal: journal.clone(),
+                        epoch,
                     },
                     info,
                 )
@@ -1551,6 +1611,30 @@ impl Client {
                 Ok(plaintext_outcome) => {
                     outcome.dispatched |= plaintext_outcome.dispatched;
                     outcome.skdm_only |= plaintext_outcome.skdm_only;
+                }
+                Err(e) if is_refused_plaintext(&e) => {
+                    // The cache refused a store its handling made under its
+                    // decrypt's recovery epoch (a sender-key distribution it
+                    // carries): an interruption, as a refused decrypt is. Its
+                    // decrypted payload stands (the redelivery repeats it);
+                    // the plaintexts after it are left to the redelivery with
+                    // it, and nothing answers the stanza.
+                    log::debug!(
+                        "[msg:{}] The cache refused a store of a plaintext from {}; leaving the rest of the stanza to the redelivery",
+                        ObservedId::new(info.id.as_str()),
+                        info.source.sender.observe()
+                    );
+                    outcome.recovery_deferred = true;
+                    outcome.had_failure = true;
+                    for rest in deferred.by_ref() {
+                        self.report_enc_decrypt_failure(
+                            info,
+                            rest.enc_index,
+                            rest.enc_type,
+                            EncDecryptFailureReason::NotAttempted,
+                        );
+                    }
+                    break;
                 }
                 Err(e) => {
                     log::warn!(
@@ -1755,6 +1839,8 @@ impl Client {
                 permit_slot.as_ref(),
                 lane_generation,
             );
+            #[cfg(test)]
+            self.inbound_commit_batch.decision_pause().point().await;
             let decrypt_res = {
                 let decrypt_res = decrypt_session_message(
                     &mut parsed_message,
@@ -1814,10 +1900,19 @@ impl Client {
                             state: state.as_deref(),
                             session_type: session_type.as_deref(),
                         },
-                        receive.as_ref(),
+                        (receive.as_ref(), adapter.epoch()),
                     );
                 }
                 Err(e) => {
+                    if adapter.take_store_refusal(&e) {
+                        self.defer_refused_session_rest(
+                            &mut outcome,
+                            info,
+                            (enc_index, enc_type),
+                            payloads_iter,
+                        );
+                        return (outcome, deferred, Some(timer));
+                    }
                     // Handle DuplicatedMessage: This is expected when messages are redelivered during reconnection
                     if let SignalProtocolError::DuplicatedMessage(chain, counter) = e {
                         log::debug!(
@@ -2116,8 +2211,17 @@ impl Client {
                                         state: state.as_deref(),
                                         session_type: session_type.as_deref(),
                                     },
-                                    receive.as_ref(),
+                                    (receive.as_ref(), adapter.epoch()),
                                 );
+                            }
+                            Err(retry_err) if adapter.take_store_refusal(&retry_err) => {
+                                self.defer_refused_session_rest(
+                                    &mut outcome,
+                                    info,
+                                    (enc_index, enc_type),
+                                    payloads_iter,
+                                );
+                                return (outcome, deferred, Some(timer));
                             }
                             Err(retry_err) => {
                                 // Handle DuplicatedMessage in retry path: This commonly happens during reconnection
@@ -2609,9 +2713,9 @@ impl Client {
         stanza_origin: raw_pending::StanzaOrigin,
         permit: Option<&MessagePermit>,
         lane_generation: u64,
-    ) -> Result<(), DecryptionError> {
+    ) -> Result<bool, DecryptionError> {
         if payloads.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut adapter = self.signal_adapter();
 
@@ -2627,7 +2731,7 @@ impl Client {
             .sender_key_lock(&sender_key_name)
             .await;
 
-        for payload in payloads {
+        for (position, payload) in payloads.iter().enumerate() {
             let padding_version = payload.padding_version;
             let enc_index = payload.enc_index;
             let enc_type = payload.enc_type.as_wire_str();
@@ -2639,15 +2743,20 @@ impl Client {
                 info.source.sender.observe()
             );
 
-            let (receive, decrypt_result) = {
+            let (receive, epoch, decrypt_result) = {
                 let _chain_guard = chain_lock.lock().await;
                 // Each `<enc>` is a phase of its own, decided at its decrypt
                 // from the stanza's permit: unless the drain covers it, its
                 // advance is held until its plaintext is journaled, and
                 // abandoned when this iteration ends without that
-                // (`live_receive`).
+                // (`live_receive`). The recovery epoch comes first
+                // (`decrypt_epoch`).
+                let epoch = decrypt_epoch(&self);
                 let receive = uncovered_receive_phase(&self, permit, lane_generation);
                 adapter.set_receive(receive.as_ref().map(live_receive::LiveReceivePhase::scope));
+                adapter.set_epoch(epoch);
+                #[cfg(test)]
+                self.inbound_commit_batch.decision_pause().point().await;
                 // A refcount bump: the skmsg stays a slice of the frame buffer
                 // through parsing rather than being copied per message.
                 let decrypt_result = if let Some(provider) = self.runtime.crypto_provider() {
@@ -2666,8 +2775,15 @@ impl Client {
                     )
                     .await
                 };
-                (receive, decrypt_result)
+                (receive, epoch, decrypt_result)
             };
+            if decrypt_result
+                .as_ref()
+                .is_err_and(|error| adapter.take_store_refusal(error))
+            {
+                self.interrupt_group_rest(info, &payloads[position..]);
+                return Ok(true);
+            }
             let journal = receive
                 .as_ref()
                 .filter(|_| decrypt_result.is_ok())
@@ -2714,11 +2830,18 @@ impl Client {
                                 producer: stanza_origin,
                                 receipt: None,
                                 journal: journal.clone(),
+                                epoch: Some(epoch),
                             },
                             info,
                         )
                         .await
                     {
+                        if is_refused_plaintext(&e) {
+                            // Its decrypted payload stands, and the redelivery
+                            // repeats it.
+                            self.interrupt_group_rest(info, &payloads[position + 1..]);
+                            return Ok(true);
+                        }
                         log::warn!("Failed processing group plaintext (batch): {e:?}");
                         self.report_enc_decrypt_failure(
                             info,
@@ -2866,7 +2989,28 @@ impl Client {
                 }
             }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// The cache refused a store of a group `<enc>`'s decrypt, or of its
+    /// plaintext's handling (`SignalProtocolStoreAdapter::take_store_refusal`):
+    /// an interruption, never a decrypt failure. The `<enc>`s in `rest` are
+    /// left to the redelivery, reported not attempted, and the caller leaves
+    /// the stanza unanswered.
+    fn interrupt_group_rest(&self, info: &Arc<MessageInfo>, rest: &[EncPayload]) {
+        log::debug!(
+            "[msg:{}] The cache refused a group decrypt's store from {} (a lossy clear passed its recovery epoch); leaving the stanza to the redelivery",
+            ObservedId::new(info.id.as_str()),
+            info.source.sender.observe()
+        );
+        for payload in rest {
+            self.report_enc_decrypt_failure(
+                info,
+                payload.enc_index,
+                payload.enc_type.as_wire_str(),
+                EncDecryptFailureReason::NotAttempted,
+            );
+        }
     }
 
     /// WA Web: online → `syncDeviceListJob`, offline → `OfflinePendingDeviceCache`.
@@ -2950,6 +3094,7 @@ impl Client {
                 producer: raw_pending::StanzaOrigin::new(),
                 receipt: None,
                 journal: None,
+                epoch: None,
             },
             info,
         )
@@ -3004,6 +3149,7 @@ impl Client {
             producer: stanza_origin,
             receipt,
             journal,
+            epoch,
         } = slot;
         let origin = raw_pending::DeliveryOrigin {
             stanza: stanza_origin,
@@ -3128,7 +3274,7 @@ impl Client {
                     &info.source.sender,
                     &info.id,
                     axolotl_bytes,
-                    receive.as_ref(),
+                    (receive.as_ref(), epoch),
                 )
                 .await;
             if let Err(error) = result {
@@ -3406,6 +3552,29 @@ impl Client {
         }
     }
 
+    /// The cache refused the store of this `<enc>`'s decrypt
+    /// (`SignalProtocolStoreAdapter::take_store_refusal`): an interruption. The
+    /// decrypt kept nothing, so the batch stops here as
+    /// [`Self::defer_session_rest`] does: this `<enc>` and the rest are left
+    /// to the redelivery, nothing answers the stanza, and the successful
+    /// prefix is projected, so no advance of it stays in the cache without its
+    /// plaintext.
+    fn defer_refused_session_rest(
+        &self,
+        outcome: &mut SessionBatchOutcome,
+        info: &Arc<MessageInfo>,
+        enc: (usize, &'static str),
+        rest: impl Iterator<Item = EncPayload>,
+    ) {
+        log::debug!(
+            "[msg:{}] The cache refused a store of {} from {} (a lossy clear passed its recovery epoch, or its checkout went stale); leaving it and the rest of the batch to the redelivery",
+            ObservedId::new(info.id.as_str()),
+            enc.1,
+            info.source.sender.observe()
+        );
+        self.defer_session_rest(outcome, info, enc, rest);
+    }
+
     /// The session batch stops at this `<enc>` and leaves it and the rest to the
     /// redelivery (`recovery_deferred`); the successful prefix is projected.
     fn defer_session_rest(
@@ -3571,7 +3740,7 @@ impl Client {
                     padding_version,
                     enc_index,
                     annotations,
-                    receive.as_ref(),
+                    (receive.as_ref(), adapter.epoch()),
                 );
                 MigrationDecryptResult::Decrypted
             }
@@ -3581,6 +3750,13 @@ impl Client {
                     ObservedId::new(info.id.as_str())
                 );
                 MigrationDecryptResult::Duplicate
+            }
+            Err(retry_err) if adapter.take_store_refusal(&retry_err) => {
+                log::debug!(
+                    "[msg:{}] The cache refused the migrated decrypt's store; leaving the rest of the batch to the redelivery",
+                    ObservedId::new(info.id.as_str())
+                );
+                MigrationDecryptResult::Deferred
             }
             Err(retry_err) => {
                 log::warn!(

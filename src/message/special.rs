@@ -388,14 +388,16 @@ impl Client {
             sender_jid,
             message_id,
             axolotl_bytes,
-            None,
+            (None, None),
         )
         .await
     }
 
     /// Process the sender-key distribution a plaintext carried. Under a live
     /// receive's scope (`receive`, the plaintext's), the chain is stored held
-    /// by that receive until its plaintexts are journaled.
+    /// by that receive until its plaintexts are journaled; under the recovery
+    /// epoch of the decrypt that produced the plaintext (`epoch`), it is
+    /// refused once a lossy clear has passed that epoch.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.skdm", level = "debug", skip_all, fields(group = %group_jid.observe(), sender = %sender_jid.observe())))]
     pub(crate) async fn handle_sender_key_distribution_message_in(
         self: &Arc<Self>,
@@ -403,11 +405,20 @@ impl Client {
         sender_jid: &Jid,
         message_id: &str,
         axolotl_bytes: &[u8],
-        receive: Option<&wacore::store::signal_cache::ReceiveScope>,
+        (receive, epoch): (
+            Option<&wacore::store::signal_cache::ReceiveScope>,
+            Option<wacore::store::signal_cache::RecoveryEpoch>,
+        ),
     ) -> Result<(), crate::features::SignalError> {
         if let Err(e) = self
             .signal()
-            .process_sender_key_distribution_cached(group_jid, sender_jid, axolotl_bytes, receive)
+            .process_sender_key_distribution_cached(
+                group_jid,
+                sender_jid,
+                axolotl_bytes,
+                receive,
+                epoch,
+            )
             .await
         {
             // A malformed payload is what the sender put in the field, not a
@@ -422,6 +433,19 @@ impl Client {
             if matches!(e, crate::features::SignalError::InvalidInput(_)) {
                 log::warn!(
                     "[msg:{}] Failed to process SenderKeyDistributionMessage from {}: {:?}",
+                    message_id,
+                    sender_jid.observe(),
+                    e
+                );
+            } else if matches!(
+                &e,
+                crate::features::SignalError::Protocol(error)
+                    if crate::store::signal_adapter::is_refused_store(error)
+            ) {
+                // An interruption, not a fault: the stanza is left to the
+                // redelivery, which distributes the chain again.
+                log::debug!(
+                    "[msg:{}] The cache refused the SenderKeyDistributionMessage's chain from {}: {:?}",
                     message_id,
                     sender_jid.observe(),
                     e

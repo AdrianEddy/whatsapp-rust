@@ -64,6 +64,7 @@ impl Client {
                     producer: entry.origin.stanza,
                     receipt: self.inbound_commit_batch.live_retention.receipt_for(info),
                     journal: None,
+                    epoch: None,
                 },
                 &entry.info,
             ))
@@ -728,6 +729,7 @@ mod tests {
                         producer: origin,
                         receipt: None,
                         journal: None,
+                        epoch: None,
                     },
                     &info,
                 )

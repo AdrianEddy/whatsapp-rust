@@ -3,7 +3,7 @@ use crate::store::persistence_manager::PersistenceManager;
 use crate::store::signal_cache::SignalStoreCache;
 use async_trait::async_trait;
 use std::sync::Arc;
-use wacore::store::signal_cache::ReceiveScope;
+use wacore::store::signal_cache::{ReceiveScope, RecoveryEpoch};
 
 /// A scoped, thread-local trust policy for current-thread crypto fixtures.
 /// Production deliberately trusts identities, so a real libsignal rejection
@@ -90,6 +90,40 @@ where
     move |e| SignalProtocolError::BackendError(context, e.into())
 }
 
+/// The cache refused a decrypt's checkout or sender-key store: a lossy clear
+/// passed the recovery epoch that the decrypt's coverage decision sampled
+/// (`SignalStoreCache::recovery_epoch`). The source of the `BackendError` the
+/// store returns, so the receive path tells the refusal from a storage
+/// failure ([`SignalProtocolStoreAdapter::take_store_refusal`]).
+#[derive(Debug, thiserror::Error)]
+#[error("the Signal cache refused the store: a lossy clear passed its recovery epoch")]
+pub(crate) struct RefusedStore;
+
+fn refused_store(context: &'static str) -> SignalProtocolError {
+    SignalProtocolError::BackendError(context, Box::new(RefusedStore))
+}
+
+/// Whether `error` is the cache's refusal of a store ([`RefusedStore`]).
+pub(crate) fn is_refused_store(error: &SignalProtocolError) -> bool {
+    matches!(error, SignalProtocolError::BackendError(_, source) if source.is::<RefusedStore>())
+}
+
+/// What a decrypt's coverage decision gives the session store beyond the live
+/// receive's scope ([`SignalProtocolStoreAdapter::set_epoch`]).
+#[derive(Clone, Default)]
+struct DecryptStores {
+    /// The cache's recovery epoch, sampled before the decision: a checkout
+    /// under it is refused once a lossy clear has passed it.
+    epoch: Option<RecoveryEpoch>,
+    /// The cache refused a restore of the decrypt's checkout (a stale key, or
+    /// a queued restore it didn't complete), which libsignal reports as an
+    /// invalid state of its own: recorded here for the receive path.
+    refused_restore: bool,
+    /// The completion of a restore the cache queued, until libsignal waits
+    /// for it.
+    queued: Option<Arc<portable_atomic::AtomicBool>>,
+}
+
 /// A row we stored that no longer converts back into a record.
 ///
 /// Rebranded as a backend error rather than propagated as-is: the conversion
@@ -139,6 +173,7 @@ pub struct SessionAdapter(
     /// A live receive's decrypts: what they return is held until the
     /// receive's plaintexts are journaled (`LiveReceiveHold`).
     Option<ReceiveScope>,
+    DecryptStores,
 );
 #[derive(Clone)]
 pub struct IdentityAdapter(SharedDevice);
@@ -148,9 +183,11 @@ pub struct PreKeyAdapter(SharedDevice);
 pub struct SignedPreKeyAdapter(SharedDevice);
 
 /// The sender-key store; under a live receive's scope what it stores is
-/// held until the receive's plaintexts are journaled (`LiveReceiveHold`).
+/// held until the receive's plaintexts are journaled (`LiveReceiveHold`),
+/// and under a decrypt's recovery epoch it is refused once a lossy clear has
+/// passed that epoch.
 #[derive(Clone)]
-pub struct SenderKeyAdapter(SharedDevice, Option<ReceiveScope>);
+pub struct SenderKeyAdapter(SharedDevice, Option<ReceiveScope>, Option<RecoveryEpoch>);
 
 impl SenderKeyAdapter {
     /// Build a standalone sender-key store without constructing the full
@@ -163,12 +200,20 @@ impl SenderKeyAdapter {
                 cache,
             },
             None,
+            None,
         )
     }
 
     /// This store under a live receive's `scope`.
     pub fn receiving(mut self, scope: Option<ReceiveScope>) -> Self {
         self.1 = scope;
+        self
+    }
+
+    /// This store under the recovery epoch of the decrypt whose plaintext it
+    /// serves ([`SignalProtocolStoreAdapter::set_epoch`]).
+    pub(crate) fn under_epoch(mut self, epoch: Option<RecoveryEpoch>) -> Self {
+        self.2 = epoch;
         self
     }
 }
@@ -195,11 +240,11 @@ impl SignalProtocolStoreAdapter {
             cache,
         };
         Self {
-            session_store: SessionAdapter(shared.clone(), None, None),
+            session_store: SessionAdapter(shared.clone(), None, None, DecryptStores::default()),
             identity_store: IdentityAdapter(shared.clone()),
             pre_key_store: PreKeyAdapter(shared.clone()),
             signed_pre_key_store: SignedPreKeyAdapter(shared.clone()),
-            sender_key_store: SenderKeyAdapter(shared, None),
+            sender_key_store: SenderKeyAdapter(shared, None, None),
         }
     }
 
@@ -216,6 +261,36 @@ impl SignalProtocolStoreAdapter {
         self.sender_key_store.1 = scope;
     }
 
+    /// Put the session and sender-key stores under `epoch`, the cache's
+    /// recovery epoch that a decrypt's coverage decision sampled first
+    /// (`SignalStoreCache::recovery_epoch`): the decrypt's checkout and
+    /// sender-key store are refused once a lossy clear has passed it. Clears
+    /// what an earlier decrypt's stores recorded.
+    pub(crate) fn set_epoch(&mut self, epoch: RecoveryEpoch) {
+        self.session_store.3 = DecryptStores {
+            epoch: Some(epoch),
+            ..DecryptStores::default()
+        };
+        self.sender_key_store.2 = Some(epoch);
+    }
+
+    /// The epoch of [`Self::set_epoch`], for what the decrypt's plaintext
+    /// stores in turn (a sender-key distribution it carries).
+    pub(crate) fn epoch(&self) -> Option<RecoveryEpoch> {
+        self.session_store.3.epoch
+    }
+
+    /// Whether `error`, a decrypt's, is the cache's refusal of one of its
+    /// stores: a checkout or a sender-key store under a recovery epoch that a
+    /// lossy clear has passed ([`RefusedStore`]), or a restore of the decrypt's
+    /// checkout (on its commit or on libsignal's return of it after an error)
+    /// that the cache refused or didn't complete. Such a decrypt kept nothing
+    /// and is an interruption, never a decrypt failure: its stanza is left for
+    /// the redelivery to decrypt again. Takes the restore's record.
+    pub(crate) fn take_store_refusal(&mut self, error: &SignalProtocolError) -> bool {
+        std::mem::take(&mut self.session_store.3.refused_restore) | is_refused_store(error)
+    }
+
     pub fn as_signal_stores(&mut self) -> wacore::send::SignalStores<'_> {
         wacore::send::SignalStores {
             session_store: &mut self.session_store,
@@ -224,6 +299,37 @@ impl SignalProtocolStoreAdapter {
             signed_prekey_store: &self.signed_pre_key_store,
             sender_key_store: &mut self.sender_key_store,
         }
+    }
+}
+
+impl SessionAdapter {
+    /// A checkout's error. Under a recovery epoch that a lossy clear has
+    /// passed it is the cache's refusal ([`RefusedStore`]): a refusal comes
+    /// only once the epoch is passed, and the epochs only grow, so any error
+    /// of a checkout whose decision predates a lossy clear is one.
+    fn checkout_error(&self, error: anyhow::Error) -> SignalProtocolError {
+        if self
+            .3
+            .epoch
+            .is_some_and(|epoch| self.0.cache.recovery_epoch() != epoch)
+        {
+            log::debug!("session checkout under a passed recovery epoch: {error:#}");
+            return refused_store("session checkout");
+        }
+        signal_err("backend")(error)
+    }
+
+    /// Records a restore the cache refused, or one it queued, for
+    /// [`SignalProtocolStoreAdapter::take_store_refusal`].
+    fn note_restore(&mut self, result: SessionCheckoutStoreResult) -> SessionCheckoutStoreResult {
+        match &result {
+            SessionCheckoutStoreResult::Rejected => self.3.refused_restore = true,
+            SessionCheckoutStoreResult::Pending(completion) => {
+                self.3.queued = Some(Arc::clone(completion));
+            }
+            SessionCheckoutStoreResult::Stored | SessionCheckoutStoreResult::Unhandled(_) => {}
+        }
+        result
     }
 }
 
@@ -262,10 +368,10 @@ impl SessionStore for SessionAdapter {
         let device = self.0.device();
         self.0
             .cache
-            .checkout_session_in(address, &*device.backend, self.2.as_ref())
+            .checkout_session_in(address, &*device.backend, self.2.as_ref(), self.3.epoch)
             .await
             .map(|(record, checkout)| (record, Some(checkout)))
-            .map_err(signal_err("backend"))
+            .map_err(|error| self.checkout_error(error))
     }
 
     fn try_load_session_for_update(
@@ -275,11 +381,11 @@ impl SessionStore for SessionAdapter {
     {
         self.0
             .cache
-            .try_checkout_session_in(address, self.2.as_ref())
+            .try_checkout_session_in(address, self.2.as_ref(), self.3.epoch)
             .map(|result| {
                 result
                     .map(|(record, checkout)| (record, Some(checkout)))
-                    .map_err(signal_err("backend"))
+                    .map_err(|error| self.checkout_error(error))
             })
     }
 
@@ -293,9 +399,11 @@ impl SessionStore for SessionAdapter {
         let Some(checkout) = checkout else {
             return SessionCheckoutStoreResult::Unhandled(record);
         };
-        self.0
-            .cache
-            .restore_session_from_checkout(address, record, checkout, had_session)
+        let result =
+            self.0
+                .cache
+                .restore_session_from_checkout(address, record, checkout, had_session);
+        self.note_restore(result)
     }
 
     fn cancel_session_checkout(
@@ -319,13 +427,14 @@ impl SessionStore for SessionAdapter {
         let Some(checkout) = checkout else {
             return SessionCheckoutStoreResult::Unhandled(record);
         };
-        self.0.cache.restore_session_with_consumed_prekey(
+        let result = self.0.cache.restore_session_with_consumed_prekey(
             address,
             record,
             checkout,
             had_session,
             consumed_prekey.map(Into::into),
-        )
+        );
+        self.note_restore(result)
     }
 
     // A live receive's decrypt returns its advance held, `replaced` kept as
@@ -333,8 +442,8 @@ impl SessionStore for SessionAdapter {
     // Under a receive's scope a commit without a checkout key is refused:
     // every checkout this store issues carries one, and libsignal's keyless
     // fallback (`store_session`) would store the advance unheld, flushable
-    // before its plaintext is journaled. The decrypt fails as a stale
-    // checkout's does, and nothing is stored.
+    // before its plaintext is journaled. It is refused as a stale checkout's
+    // restore is (`take_store_refusal`), and nothing is stored.
     fn try_store_received_session_replacing(
         &mut self,
         address: &ProtocolAddress,
@@ -353,22 +462,33 @@ impl SessionStore for SessionAdapter {
                 consumed_prekey,
             );
         };
-        let Some(checkout) = checkout else {
-            return SessionCheckoutStoreResult::Rejected;
+        let result = match checkout {
+            Some(checkout) => self.0.cache.restore_session_held(
+                address,
+                record,
+                replaced,
+                checkout,
+                had_session,
+                consumed_prekey.map(Into::into),
+                scope,
+            ),
+            None => SessionCheckoutStoreResult::Rejected,
         };
-        self.0.cache.restore_session_held(
-            address,
-            record,
-            replaced,
-            checkout,
-            had_session,
-            consumed_prekey.map(Into::into),
-            scope,
-        )
+        self.note_restore(result)
     }
 
     async fn complete_session_checkout(&mut self) {
         self.0.cache.complete_session_checkout().await;
+        // libsignal waits here only for a restore the cache queued, and fails
+        // the decrypt if the cache didn't complete it.
+        if self
+            .3
+            .queued
+            .take()
+            .is_some_and(|completion| !completion.load(portable_atomic::Ordering::Acquire))
+        {
+            self.3.refused_restore = true;
+        }
     }
 
     fn try_has_session(
@@ -687,11 +807,16 @@ impl wacore::libsignal::protocol::SenderKeyStore for SenderKeyAdapter {
         sender_key_name: &SenderKeyName,
         record: wacore::libsignal::protocol::SenderKeyRecord,
     ) -> wacore::libsignal::protocol::error::Result<()> {
-        self.0
+        if self
+            .0
             .cache
-            .put_sender_key_in(sender_key_name, record, self.1.as_ref())
-            .await;
-        Ok(())
+            .put_sender_key_in(sender_key_name, record, self.1.as_ref(), self.2)
+            .await
+        {
+            Ok(())
+        } else {
+            Err(refused_store("store_sender_key"))
+        }
     }
 
     async fn load_sender_key(

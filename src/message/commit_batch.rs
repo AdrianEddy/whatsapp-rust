@@ -447,6 +447,12 @@ impl InboundCommitBatcher {
     pub(crate) fn live_flush_pause(&self) -> &TestPause {
         &self.live_retention.live_flush_pause
     }
+
+    /// Where a decrypt parks after its coverage decision, before its stores
+    /// (`hold_uncovered_session_decrypt`, the group decrypt's decision).
+    pub(crate) fn decision_pause(&self) -> &TestPause {
+        &self.live_retention.decision_pause
+    }
 }
 
 #[cfg(any(test, feature = "bench-harness"))]
@@ -1826,7 +1832,12 @@ impl Client {
                 // failed flush retained AND no flush since re-persisted: a
                 // total-storage-outage corner where the system is already
                 // degraded, and losing redeliverable-on-reauth state beats
-                // silently acking a rowless duplicate.
+                // silently acking a rowless duplicate. A worker that the drain
+                // covered when it decided its decrypt, and that stores after
+                // this clear, is refused by the cache's recovery epoch, which
+                // the clear passes (`message::receive`'s `decrypt_epoch`): the
+                // next connection's drain, whose flushes don't wait for its
+                // retired permit, never finds its advance in the cache.
                 log::warn!(
                     "Timed out settling the inbound drain during teardown; dropping the dirty Signal cache so no rowless ratchet advance can persist"
                 );

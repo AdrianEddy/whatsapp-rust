@@ -7,7 +7,9 @@
 //! settles with its slot out release, and the warning a long wait gives. Over
 //! the `InMemoryBackend`; every wait is polled once to show it pending and then
 //! released by the settlement it waits for, never by a clock (a long wait's
-//! warning runs on a timer double that is over at once).
+//! warning runs on a timer double that is over at once). WF33's tests, at the
+//! end: a decrypt's checkout and sender-key store under a recovery epoch that
+//! a lossy clear has passed keep nothing.
 
 use super::*;
 use crate::libsignal::protocol::{ChainKey, IdentityKey, KeyPair, RootKey, SessionState};
@@ -155,7 +157,7 @@ async fn held_decrypt(
     prekey: Option<u32>,
 ) {
     let (record, checkout) = cache
-        .checkout_session_in(address, backend, Some(scope))
+        .checkout_session_in(address, backend, Some(scope), None)
         .now_or_never()
         .expect("the receive's own checkout never waits")
         .unwrap();
@@ -377,7 +379,7 @@ async fn a_queued_held_restore_is_held() {
     let hold = live_receive(&cache);
     let scope = hold.scope();
     let (record, checkout) = cache
-        .checkout_session_in(&address, &backend, Some(&scope))
+        .checkout_session_in(&address, &backend, Some(&scope), None)
         .await
         .unwrap();
     let guard = cache.sessions.lock().await;
@@ -441,9 +443,11 @@ async fn a_lossy_clear_wakes_what_waits_on_a_receive() {
     let hold = live_receive(&cache);
     let scope = hold.scope();
     held_decrypt(&cache, &backend, &address, &scope, session_at(2), None).await;
-    cache
-        .put_sender_key_in(&name, sender_key(2), Some(&scope))
-        .await;
+    assert!(
+        cache
+            .put_sender_key_in(&name, sender_key(2), Some(&scope), None)
+            .await
+    );
     let mut session = Box::pin(current_session(&cache, &backend, &address));
     let mut sender_key_read = Box::pin(cache.get_sender_key(&name, &backend));
     assert!(futures::poll!(session.as_mut()).is_pending());
@@ -463,9 +467,11 @@ async fn a_lossy_clear_wakes_what_waits_on_a_receive() {
         "the clear abandoned the receive whose claims it dropped"
     );
     held_decrypt(&cache, &backend, &address, &scope, session_at(3), None).await;
-    cache
-        .put_sender_key_in(&name, sender_key(3), Some(&scope))
-        .await;
+    assert!(
+        cache
+            .put_sender_key_in(&name, sender_key(3), Some(&scope), None)
+            .await
+    );
     hold.journaled();
     cache.flush(&backend).await.unwrap();
     assert_eq!(stored_session(&cache, &backend, &address).await, Some(1));
@@ -489,7 +495,7 @@ async fn a_receive_settled_with_its_slot_out_holds_nothing_up() {
         let scope = hold.scope();
         held_decrypt(&cache, &backend, &address, &scope, session_at(2), None).await;
         let (record, checkout) = cache
-            .checkout_session_in(&address, &backend, Some(&scope))
+            .checkout_session_in(&address, &backend, Some(&scope), None)
             .now_or_never()
             .expect("the receive's own checkout never waits")
             .unwrap();
@@ -575,9 +581,11 @@ async fn a_held_sender_key_is_written_only_once_journaled() {
     cache.flush(&backend).await.unwrap();
     let hold = live_receive(&cache);
     let scope = hold.scope();
-    cache
-        .put_sender_key_in(&name, sender_key(2), Some(&scope))
-        .await;
+    assert!(
+        cache
+            .put_sender_key_in(&name, sender_key(2), Some(&scope), None)
+            .await
+    );
     assert!(cache.sender_key_held_by(&name, &scope).await);
     let own = cache
         .get_sender_key_in(&name, &backend, Some(&scope))
@@ -607,9 +615,11 @@ async fn an_abandoned_receive_puts_the_sender_key_back() {
             cache.clear_after_flush().await;
         }
         let hold = live_receive(&cache);
-        cache
-            .put_sender_key_in(&name, sender_key(2), Some(&hold.scope()))
-            .await;
+        assert!(
+            cache
+                .put_sender_key_in(&name, sender_key(2), Some(&hold.scope()), None)
+                .await
+        );
         cache.flush(&backend).await.unwrap();
         drop(hold);
         cache.flush(&backend).await.unwrap();
@@ -630,12 +640,100 @@ async fn a_deletion_of_a_held_sender_key_waits_for_the_receive() {
     cache.put_sender_key(&name, sender_key(1)).await;
     cache.flush(&backend).await.unwrap();
     let hold = live_receive(&cache);
-    cache
-        .put_sender_key_in(&name, sender_key(2), Some(&hold.scope()))
-        .await;
+    assert!(
+        cache
+            .put_sender_key_in(&name, sender_key(2), Some(&hold.scope()), None)
+            .await
+    );
     let mut deletion = Box::pin(cache.delete_sender_key_durable(&name, &backend));
     assert!(futures::poll!(deletion.as_mut()).is_pending());
     hold.journaled();
     deletion.await.unwrap();
     assert_eq!(stored_sender_key(&cache, &backend, &name).await, None);
+}
+
+// WF33: a decrypt's stores under the recovery epoch its decision sampled.
+
+/// A checkout under an epoch that a lossy clear has since passed is refused,
+/// on the warm path and the cold one, and pins nothing: an unscoped checkout
+/// of the address goes on as before, and one under the current epoch too.
+#[tokio::test]
+async fn a_checkout_under_a_passed_epoch_is_refused_and_pins_nothing() {
+    let (backend, cache, address) = (InMemoryBackend::new(), SignalStoreCache::new(), alice());
+    settled(&cache, &backend, &address).await;
+    let epoch = cache.recovery_epoch();
+    cache.clear().await;
+    assert!(
+        cache
+            .checkout_session_in(&address, &backend, None, Some(epoch))
+            .await
+            .is_err(),
+        "the cold checkout is refused"
+    );
+    assert_eq!(current_session(&cache, &backend, &address).await, Some(1));
+    assert!(
+        matches!(
+            cache.try_checkout_session_in(&address, None, Some(epoch)),
+            Some(Err(_))
+        ),
+        "the warm checkout is refused"
+    );
+    let hold = live_receive(&cache);
+    assert!(
+        cache
+            .checkout_session_in(&address, &backend, Some(&hold.scope()), Some(epoch))
+            .await
+            .is_err(),
+        "under a receive's scope too"
+    );
+    assert_eq!(
+        current_session(&cache, &backend, &address).await,
+        Some(1),
+        "nothing was left checked out"
+    );
+    let (record, checkout) = cache
+        .checkout_session_in(&address, &backend, None, Some(cache.recovery_epoch()))
+        .await
+        .expect("the current epoch's checkout");
+    let record = record.expect("the session");
+    assert_eq!(index_of(&record), 1);
+    let restored = cache.restore_session_from_checkout(&address, record, checkout, true);
+    assert!(matches!(restored, SessionCheckoutStoreResult::Stored));
+}
+
+/// A sender-key store under an epoch that a lossy clear has since passed
+/// keeps nothing, under a receive's scope or none, and says so; one under the
+/// current epoch is stored.
+#[tokio::test]
+async fn a_sender_key_store_under_a_passed_epoch_keeps_nothing() {
+    let (backend, cache, name) = (InMemoryBackend::new(), SignalStoreCache::new(), chain());
+    cache.put_sender_key(&name, sender_key(1)).await;
+    cache.flush(&backend).await.unwrap();
+    let epoch = cache.recovery_epoch();
+    cache.clear().await;
+    assert!(
+        !cache
+            .put_sender_key_in(&name, sender_key(2), None, Some(epoch))
+            .await,
+        "the store is refused"
+    );
+    let hold = live_receive(&cache);
+    assert!(
+        !cache
+            .put_sender_key_in(&name, sender_key(2), Some(&hold.scope()), Some(epoch))
+            .await,
+        "under a receive's scope too"
+    );
+    hold.journaled();
+    cache.flush(&backend).await.unwrap();
+    assert_eq!(stored_sender_key(&cache, &backend, &name).await, Some(1));
+    let read = cache.get_sender_key(&name, &backend).await.unwrap();
+    assert_eq!(read.as_deref().map(chain_id_of), Some(1), "nothing cached");
+    assert!(
+        cache
+            .put_sender_key_in(&name, sender_key(3), None, Some(cache.recovery_epoch()))
+            .await
+    );
+    cache.flush(&backend).await.unwrap();
+    assert_eq!(stored_sender_key(&cache, &backend, &name).await, Some(3));
 }

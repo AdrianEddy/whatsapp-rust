@@ -736,10 +736,14 @@ mod tests {
         // Each active chat retains this allocation even while its worker waits.
         // On the pinned nightly: 6504 bytes (8096 with tracing spans), versus
         // 7568 (8432 with tracing) when PDO recovery was inline in every lane.
+        // A decrypt's stores and plaintexts carry the recovery epoch its
+        // coverage decision sampled (the store adapters' epoch and refusal
+        // record, a plaintext's epoch for the sender-key distribution it
+        // carries): 7344 bytes on Windows with stable 1.99.1, up from 7128.
         let budget = if cfg!(feature = "tracing") {
-            8 * 1024
+            8 * 1024 + 256
         } else {
-            7 * 1024
+            7 * 1024 + 256
         };
         assert!(
             task_size <= budget,

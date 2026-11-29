@@ -12069,6 +12069,7 @@ async fn raw_pending_live_equal_parts_survive_prefix_cleanup_and_later_hook_fail
                                 producer,
                                 receipt: None,
                                 journal: None,
+                                epoch: None,
                             },
                             &info,
                         )
@@ -22013,6 +22014,7 @@ async fn raw_pending_sibling_bypass_keeps_default_duplicate_suppression() {
                     producer,
                     receipt: None,
                     journal: None,
+                    epoch: None,
                 },
                 &info,
             )
