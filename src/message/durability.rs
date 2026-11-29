@@ -63,6 +63,7 @@ impl Client {
                     },
                     producer: entry.origin.stanza,
                     receipt: self.inbound_commit_batch.live_retention.receipt_for(info),
+                    journal: None,
                 },
                 &entry.info,
             ))
@@ -121,6 +122,7 @@ impl Client {
                 (
                     Some(entry.origin),
                     self.inbound_commit_batch.live_retention.receipt_for(info),
+                    None,
                 ),
             )
             .await;
@@ -725,6 +727,7 @@ mod tests {
                         annotations: Default::default(),
                         producer: origin,
                         receipt: None,
+                        journal: None,
                     },
                     &info,
                 )

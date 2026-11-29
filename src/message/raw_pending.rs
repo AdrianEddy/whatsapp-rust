@@ -37,6 +37,9 @@ pub(super) struct PendingDelivery {
     // Keep MessageInfo intact: its Arc identifies the whole-stanza receipt scope.
     pub storage_sender: Option<std::sync::Arc<str>>,
     pub consumer_claimed: bool,
+    /// The live receive whose plaintext this is, discharged once its row is
+    /// durable (`live_receive`).
+    pub journal: Option<std::sync::Arc<super::live_receive::JournalObligation>>,
 }
 impl Clone for PendingDelivery {
     // Replay and cleanup share the same ownership copy rather than embedding
@@ -51,6 +54,7 @@ impl Clone for PendingDelivery {
             receipt: self.receipt.clone(),
             storage_sender: self.storage_sender.clone(),
             consumer_claimed: self.consumer_claimed,
+            journal: self.journal.clone(),
         }
     }
 }
@@ -64,6 +68,7 @@ impl From<InboundMessage> for PendingDelivery {
             receipt: None,
             storage_sender: None,
             consumer_claimed: false,
+            journal: None,
         }
     }
 }
@@ -101,6 +106,7 @@ impl PendingDelivery {
             receipt,
             storage_sender: None,
             consumer_claimed: false,
+            journal: None,
         })
     }
     pub fn retained_wire_bytes(&self) -> usize {

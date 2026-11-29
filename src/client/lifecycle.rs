@@ -2451,11 +2451,14 @@ impl Client {
         // Bump the generation FIRST: it is the "this connection is over"
         // signal every per-connection loop already polls. Chat-lane workers
         // stop draining their queues (their remaining stanzas were never
-        // acked and redeliver), stale finishers/timers stand down, and —
-        // combined with the post-permit generation re-check in
-        // process_classified_message — no decrypt can START after the
-        // permit-held cache settle below, so no rowless ratchet advances can
-        // dirty the cache behind teardown's back.
+        // acked and redeliver), stale finishers/timers stand down, and the
+        // post-permit generation re-check in process_classified_message stops
+        // a stanza still waiting for its permit. A worker already past that
+        // re-check can decrypt after the permit-held cache settle below, but
+        // the drain no longer covers a decrypt on a retired connection, so it
+        // holds what it advances until its rows are durable
+        // (`Client::drain_covers`, `message::live_receive`): no rowless
+        // ratchet advance becomes flushable behind teardown's back.
         let closed_generation = self.advance_session_generation();
         self.pending_group_device_resync.clear();
         #[cfg(feature = "client-lifecycle")]

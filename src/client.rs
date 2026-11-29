@@ -32,7 +32,7 @@ mod lifecycle;
 pub(crate) mod member_index;
 mod messaging;
 mod node_io;
-pub(crate) use node_io::PermitSuspension;
+pub(crate) use node_io::{MessagePermit, PermitSuspension};
 mod notification_scope;
 pub(crate) use notification_scope::NotificationScope;
 mod offline_admission;
@@ -499,8 +499,10 @@ pub(crate) fn resolve_offline_drain_permits(requested: usize) -> usize {
 /// The message-processing semaphore plus the number of permits a full
 /// quiescence must hold. On the drain pool that is every permit — batch
 /// flushes and mode transitions need all stanzas out of decrypt; on the live
-/// semaphore it is one, because coalesced live flushes have no whole-cache
-/// invariant to guard.
+/// semaphore it is one, because a live flush needs no stanza out of decrypt:
+/// every decrypt not under a permit of the current drain pool holds its
+/// advances out of the flush until its plaintexts are journaled
+/// (`Client::drain_covers`, `message::live_receive`).
 #[derive(Clone)]
 pub(crate) struct MessagePermitSemaphore(Arc<MessagePermitPool>);
 
@@ -515,6 +517,10 @@ impl std::ops::Deref for MessagePermitSemaphore {
 pub(crate) struct MessagePermitPool {
     pub(crate) semaphore: Arc<async_lock::Semaphore>,
     pub(crate) quiesce_permits: usize,
+    /// The quiescence takes every permit, so it excludes every holder: what a
+    /// holder decrypts can be covered by the drain's batch rule
+    /// (`Client::drain_covers`).
+    pub(crate) quiesces_every_permit: bool,
     /// Serialize partial acquisitions within this semaphore generation.
     pub(crate) quiesce_lock: Mutex<()>,
 }
@@ -526,16 +532,21 @@ impl MessagePermitSemaphore {
         Self(Arc::new(MessagePermitPool {
             semaphore: Arc::new(async_lock::Semaphore::new(permits.max(1))),
             quiesce_permits: permits.max(1),
+            quiesces_every_permit: true,
             quiesce_lock: Mutex::new(()),
         }))
     }
 
     /// Live-mode semaphore: `permits` concurrent stanzas, but a quiescence
-    /// acquire takes just one — there is no whole-cache drain flush to guard.
+    /// acquire takes just one — there is no whole-cache drain flush to guard:
+    /// unless the pool is a single permit, a decrypt under it holds its
+    /// advances out of every flush until its plaintexts are journaled
+    /// (`Client::drain_covers`, `message::live_receive`).
     pub(crate) fn live(permits: usize) -> Self {
         Self(Arc::new(MessagePermitPool {
             semaphore: Arc::new(async_lock::Semaphore::new(permits.max(1))),
             quiesce_permits: 1,
+            quiesces_every_permit: permits.max(1) == 1,
             quiesce_lock: Mutex::new(()),
         }))
     }

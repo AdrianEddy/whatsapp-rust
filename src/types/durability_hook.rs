@@ -62,10 +62,21 @@ use waproto::whatsapp as wa;
 ///
 /// The hook is awaited inside the receive pipeline, so a slow hook backpressures
 /// inbound processing (the same trade-off as whatsmeow's synchronous ack). Do
-/// not perform blocking client operations for a sender present in the batch
-/// (e.g. a synchronous reply) — that can deadlock against the per-sender Signal
-/// lock held while a 1:1 message is processed; persist and return, and spawn
-/// any reply.
+/// not await a client operation on the Signal session of a sender present in
+/// the batch: it can deadlock. A stanza received live (outside an offline
+/// drain's batch) holds each session it decrypted until every plaintext it
+/// produced is journaled, any other operation on that session waits until
+/// then, and the journaling can wait for this hook (a later plaintext of the
+/// stanza is handled only after it returns). That covers a send to the sender
+/// (a synchronous reply, or a group send that distributes the sender key to
+/// one of its devices) and the `client.signal()` calls that read, encrypt with
+/// or delete its session (`validate_session`, `assert_sessions`,
+/// `encrypt_message`, `delete_sessions`).
+/// A recovered message (below) is committed before the primary phone's reply
+/// that carries it is journaled, so while the hook runs for one that came live
+/// the phone's session is held too, and any send waits on it, since a send
+/// also encrypts for this account's own devices.
+/// Persist and return, and spawn any reply rather than awaiting it.
 /// Device metadata lookups for users outside the batch can complete here.
 /// If a lookup requires Signal cleanup or identity recovery, it returns an
 /// error instead of waiting for the hook's own processing permit (a

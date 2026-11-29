@@ -76,6 +76,30 @@ pub trait SessionStore: ThreadSafe {
     ) -> SessionCheckoutStoreResult {
         self.try_store_session_from_checkout(address, record, checkout, had_session)
     }
+    /// [`Self::try_store_received_session_from_checkout`], also handing over
+    /// `replaced`, the checkout's record as it was before the decrypt. A host
+    /// that keeps a receive's advance out of durable storage until the
+    /// plaintext it produced is journaled writes that record in the advance's
+    /// place meanwhile, and puts it back if the receive ends without it. The
+    /// default drops it.
+    fn try_store_received_session_replacing(
+        &mut self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        replaced: SessionRecord,
+        checkout: Option<SessionCheckoutKey>,
+        had_session: bool,
+        consumed_prekey: Option<PreKeyId>,
+    ) -> SessionCheckoutStoreResult {
+        drop(replaced);
+        self.try_store_received_session_from_checkout(
+            address,
+            record,
+            checkout,
+            had_session,
+            consumed_prekey,
+        )
+    }
     fn cancel_session_checkout(
         &mut self,
         _address: &ProtocolAddress,
@@ -224,13 +248,39 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
         let record = self.record.take().ok_or_else(|| {
             SignalProtocolError::InvalidState("checkout", "record already consumed".into())
         })?;
-        match self.store.try_store_received_session_from_checkout(
+        let result = self.store.try_store_received_session_from_checkout(
             &self.address,
             record,
             self.checkout,
             self.had_session,
             consumed_prekey,
-        ) {
+        );
+        self.settle_commit(result).await
+    }
+    /// Replace the checkout's record with `candidate`, a decrypt's result, and
+    /// commit it as [`Self::commit_received`] does, through
+    /// [`SessionStore::try_store_received_session_replacing`]: the store gets
+    /// the record the decrypt replaced too.
+    pub async fn commit_received_replacing(
+        mut self,
+        candidate: SessionRecord,
+        consumed_prekey: Option<PreKeyId>,
+    ) -> Result<()> {
+        let replaced = self.record.take().ok_or_else(|| {
+            SignalProtocolError::InvalidState("checkout", "record already consumed".into())
+        })?;
+        let result = self.store.try_store_received_session_replacing(
+            &self.address,
+            candidate,
+            replaced,
+            self.checkout,
+            self.had_session,
+            consumed_prekey,
+        );
+        self.settle_commit(result).await
+    }
+    async fn settle_commit(mut self, result: SessionCheckoutStoreResult) -> Result<()> {
+        match result {
             SessionCheckoutStoreResult::Stored => {
                 self.checkout = None;
             }

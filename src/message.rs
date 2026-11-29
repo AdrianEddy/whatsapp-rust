@@ -234,6 +234,11 @@ enum MigrationDecryptResult {
     /// The optional retry reason overrides the opening error only when the
     /// migrated decrypt failed locally; other failures retain the caller's mapping.
     NotDecrypted(Option<EncDecryptFailureReason>, Option<RetryReason>),
+    /// Not attempted: an earlier `<enc>` of the batch holds the sender's
+    /// session for its live receive (`live_receive`), which the migration
+    /// would wait for. The caller leaves this `<enc>` and the rest to the
+    /// redelivery.
+    Deferred,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -666,6 +671,9 @@ struct DeferredPlaintext {
     enc_index: usize,
     state: Option<String>,
     session_type: Option<String>,
+    /// Its share of the live receive that decrypted it, if one holds the
+    /// advance (`live_receive`).
+    journal: Option<Arc<live_receive::JournalObligation>>,
 }
 
 fn should_process_skmsg_after_session(
@@ -817,6 +825,7 @@ pub(crate) use wacore::protocol::retry::RetryReason;
 pub(crate) mod commit_batch;
 mod dispatch;
 mod durability;
+mod live_receive;
 mod live_retention;
 mod msg_secret;
 mod raw_pending;

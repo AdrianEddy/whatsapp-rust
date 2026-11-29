@@ -26,6 +26,18 @@ pub(crate) enum PermitSuspension {
     Reconnected,
 }
 
+/// One message-processing permit and the pool it was taken from, which decide
+/// whether the offline drain's batch rule covers what its holder decrypts
+/// ([`Client::drain_covers`]).
+pub(crate) struct MessagePermit {
+    _guard: async_lock::SemaphoreGuardArc,
+    /// The `message_semaphore_generation` that installed the pool.
+    pool: u64,
+    /// The pool's quiescence takes every permit (the drain pool), so a flush
+    /// under it excludes this holder.
+    exclusive: bool,
+}
+
 /// Non-error exits of [`Client::read_messages_loop`] — `ServerRecycle` keeps the
 /// routine reconnect path out of `Err`, so severity consumers (logs, error
 /// trackers) only fire for genuine failures.
@@ -266,17 +278,50 @@ impl Client {
     /// so re-acquire until generation and semaphore agree. Shared by stanza
     /// processing and the commit batcher: both must serialize on the same
     /// instance for the drain-flush safety argument to hold.
-    pub(crate) async fn acquire_message_processing_permit(&self) -> async_lock::SemaphoreGuardArc {
+    pub(crate) async fn acquire_message_processing_permit(&self) -> MessagePermit {
         loop {
             let (generation, pool) = self.read_message_semaphore();
-            let permit = self.acquire_arc_with_warn(&pool.semaphore).await;
+            let guard = self.acquire_arc_with_warn(&pool.semaphore).await;
             if generation == self.message_semaphore_generation.load(Ordering::SeqCst) {
-                return permit;
+                return MessagePermit {
+                    _guard: guard,
+                    pool: generation,
+                    exclusive: pool.quiesces_every_permit,
+                };
             }
             // Generation changed while waiting: drop the stale permit and
             // retry with the new semaphore.
-            drop(permit);
+            drop(guard);
         }
+    }
+
+    /// Whether the offline drain's batch rule covers a decrypt that the holder
+    /// of `permit` makes now, for a stanza of `lane_generation`'s connection.
+    ///
+    /// The rule: the decrypt's plaintexts are enqueued in the drain batch
+    /// before the permit is released, and every flush that could write its
+    /// advance first commits that batch under the quiescence of the pool the
+    /// permit is from, which the permit keeps out until then (a drain's end
+    /// and a teardown's settle take that quiescence too). It holds only while
+    /// the permit's pool is the current one and its quiescence takes every
+    /// permit (the drain pool), the batcher batches, and the stanza's
+    /// connection is the current one, so it is decided at each decrypt from
+    /// the permit held then. Every other decrypt holds its advances until its
+    /// plaintexts are journaled (`message::live_receive`): a live stanza's,
+    /// one whose permit came back from a suspension after the drain ended,
+    /// one that outlived its connection's teardown. Without a permit nothing
+    /// is covered.
+    pub(crate) fn drain_covers(
+        &self,
+        permit: Option<&MessagePermit>,
+        lane_generation: u64,
+    ) -> bool {
+        permit.is_some_and(|permit| {
+            permit.exclusive
+                && self.inbound_commit_batch.is_active()
+                && permit.pool == self.message_semaphore_generation.load(Ordering::SeqCst)
+                && self.connection_generation.load(Ordering::Acquire) == lane_generation
+        })
     }
 
     /// Acquire every permit the current pool's quiescence requires — all of
@@ -310,14 +355,16 @@ impl Client {
     /// then all permits are taken, `work` runs, and one permit is reacquired
     /// for the caller. The stanza's already-enqueued batch entries are safe to
     /// expose this way: they ride the batch being flushed, so the release
-    /// cannot surface an uncommitted ratchet advance.
+    /// cannot surface an uncommitted ratchet advance. What the stanza decrypts
+    /// after it is covered by the drain only as the permit it comes back with
+    /// is ([`Self::drain_covers`]): the drain can end while it is suspended.
     ///
     /// Returns [`PermitSuspension::Reconnected`] when the connection was
     /// replaced while suspended: the caller must abandon its remaining
     /// payloads unacked so the server redelivers them.
     pub(crate) async fn with_stanza_permit_suspended(
         &self,
-        slot: &mut Option<async_lock::SemaphoreGuardArc>,
+        slot: &mut Option<MessagePermit>,
         lane_generation: u64,
         work: impl Future<Output = bool>,
     ) -> (PermitSuspension, bool) {
@@ -331,6 +378,9 @@ impl Client {
         if self.connection_generation.load(Ordering::Acquire) != lane_generation {
             return (PermitSuspension::Reconnected, result);
         }
+        // Holding no permit: a drain's end can run here.
+        #[cfg(test)]
+        self.inbound_commit_batch.suspension_pause().point().await;
         *slot = Some(self.acquire_message_processing_permit().await);
         let suspension = if self.connection_generation.load(Ordering::Acquire) == lane_generation {
             PermitSuspension::Resumed

@@ -12068,6 +12068,7 @@ async fn raw_pending_live_equal_parts_survive_prefix_cleanup_and_later_hook_fail
                                 annotations: Default::default(),
                                 producer,
                                 receipt: None,
+                                journal: None,
                             },
                             &info,
                         )
@@ -22011,6 +22012,7 @@ async fn raw_pending_sibling_bypass_keeps_default_duplicate_suppression() {
                     annotations: Default::default(),
                     producer,
                     receipt: None,
+                    journal: None,
                 },
                 &info,
             )
@@ -23021,30 +23023,31 @@ async fn raw_pending_fresh_drain_protocol_failure_retains_ratchet_advanced_plain
     }
 }
 
+/// A group `<enc>` whose plaintext fails to be processed, after the stanza's
+/// session `<enc>` committed: the failure keeps the plaintext, holds back the
+/// stanza's one confirmation, which the two `<enc>`s share, and forwards
+/// nothing; the redelivery recovers it with exactly one confirmation and no
+/// second event. The plaintext distributes a chain of the companion sender
+/// that the client doesn't hold, so processing it reads the sender's legacy
+/// bare-address row, and that read fails: the one store read the
+/// distribution makes, since the sender's own chain is held by the receive
+/// that decrypted it (WF31) and is read from memory. (A clear of the Signal
+/// cache between the decrypt and the plaintext, which this test once used to
+/// make the chain's own read fail, keeps a held chain.)
 #[tokio::test]
 async fn raw_pending_group_plaintext_failure_blocks_shared_receipt_without_forwarding() {
     use std::sync::atomic::AtomicUsize;
     use wacore::messages::MessageUtils;
     use wacore::store::in_memory::InMemoryBackend;
-    struct Hook {
-        calls: AtomicUsize,
-        arm: std::sync::atomic::AtomicBool,
-    }
+    struct Hook(AtomicUsize);
     #[async_trait::async_trait]
     impl crate::InboundDurabilityHook for Hook {
         async fn on_messages(
             &self,
-            client: Arc<Client>,
+            _: Arc<Client>,
             items: &[wacore::types::events::InboundMessage],
         ) -> anyhow::Result<()> {
-            self.calls.fetch_add(items.len(), Ordering::Relaxed);
-            if self.arm.swap(false, Ordering::AcqRel) {
-                client
-                    .inbound_commit_batch
-                    .live_retention
-                    .pause_stage
-                    .store(true, Ordering::Release);
-            }
+            self.0.fetch_add(items.len(), Ordering::Relaxed);
             Ok(())
         }
     }
@@ -23059,10 +23062,7 @@ async fn raw_pending_group_plaintext_failure_blocks_shared_receipt_without_forwa
         wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
     )));
     seed_test_pn(&client).await;
-    let hook = Arc::new(Hook {
-        calls: AtomicUsize::new(0),
-        arm: std::sync::atomic::AtomicBool::new(true),
-    });
+    let hook = Arc::new(Hook(AtomicUsize::new(0)));
     client
         .inbound_durability_hook
         .set(hook.clone())
@@ -23072,7 +23072,8 @@ async fn raw_pending_group_plaintext_failure_blocks_shared_receipt_without_forwa
     let (handler, rx) = wacore::types::events::ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
     let group: Jid = "120363000000000092@g.us".parse().unwrap();
-    let mut alice = joined_group_sender(&client, "100000000000010@lid", &group).await;
+    let mut alice = joined_group_sender(&client, "100000000000010:5@lid", &group).await;
+    crate::test_utils::seed_adv_primary(&client, &alice.jid).await;
     let (bundle, bob) = bobs_prekey_bundle(&client).await;
     let address = bob.to_protocol_address();
     alice.install_bob_session(&address, &bundle).await;
@@ -23081,49 +23082,53 @@ async fn raw_pending_group_plaintext_failure_blocks_shared_receipt_without_forwa
     let session = alice
         .encrypt(&address, &MessageUtils::encode_and_pad(&first))
         .await;
+    // A distribution from a sender-key store of its own: a chain the client
+    // doesn't hold yet.
+    let mut rotated = AlicePeer::new("100000000000010:5@lid").await;
     let mut protocol = wa::Message::default();
     protocol.sender_key_distribution_message =
-        buffa::MessageField::some(alice.create_group_skdm(&group).await);
+        buffa::MessageField::some(rotated.create_group_skdm(&group).await);
     let encrypted_group = alice
         .encrypt_group_message(&group, &MessageUtils::encode_and_pad(&protocol))
         .await;
-    let info = group_message_info("GROUP_PLAINTEXT_RECEIPT_FAILURE", &group, &alice.jid, false);
-    let receiver = client.clone();
-    let original = Arc::clone(&info);
-    let sender = alice.jid.clone();
-    let first_payload = enc_payload_from_ciphertext(&session);
-    let mut group_payload = skmsg_payload_from_bytes(encrypted_group.clone());
-    group_payload.enc_index = 1;
-    let worker = tokio::spawn(async move {
-        process_group_classified(
-            &receiver,
-            original,
-            &sender,
-            first_payload,
-            vec![group_payload],
-        )
-        .await;
-    });
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        client
-            .inbound_commit_batch
-            .live_retention
-            .stage_ready
-            .notified(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(hook.calls.load(Ordering::Relaxed), 1);
+    // Only the legacy row is read from the store: every sender key the cache
+    // holds (the legacy row's absence among them) is dropped, then alice's
+    // chain is read back.
     client.flush_signal_cache().await.unwrap();
     client.signal_cache.clear_after_flush().await;
+    let chain = make_sender_key_name(&group, &alice.jid.to_protocol_address());
+    assert!(
+        client
+            .signal_cache
+            .get_sender_key(&chain, &*backend)
+            .await
+            .unwrap()
+            .is_some()
+    );
     backend.set_fail_sender_key_reads(true);
-    client
-        .inbound_commit_batch
-        .live_retention
-        .release_stage_for_tests();
-    worker.await.unwrap();
+    let info = group_message_info("GROUP_PLAINTEXT_RECEIPT_FAILURE", &group, &alice.jid, false);
+    let deliver = |info: Arc<MessageInfo>| {
+        let mut group_payload = skmsg_payload_from_bytes(encrypted_group.clone());
+        group_payload.enc_index = 1;
+        let classified = ClassifiedMessage {
+            device_identity: Some(bytes::Bytes::from(alice.adv_certificate())),
+            info,
+            sender_encryption_jid: alice.jid.clone(),
+            session_payloads: vec![enc_payload_from_ciphertext(&session)],
+            group_payloads: vec![group_payload],
+            bot_payloads: vec![],
+            max_sender_retry_count: 0,
+            decrypt_fail_mode: DecryptFailMode::Show,
+            ack_recipient: None,
+        };
+        client.clone().process_classified_message(
+            classified,
+            client.connection_generation.load(Ordering::Acquire),
+        )
+    };
+    deliver(Arc::clone(&info)).await;
     crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.0.load(Ordering::Relaxed), 1);
     assert_eq!(message_events_for_id(&rx, &info.id), (1, 1));
     assert!(
         client
@@ -23134,17 +23139,8 @@ async fn raw_pending_group_plaintext_failure_blocks_shared_receipt_without_forwa
     assert_eq!(message_acks_for(&transport.sent(), &info.id), 0);
     assert_eq!(delivery_receipts_for(&transport.sent(), &info.id), 0);
     backend.set_fail_sender_key_reads(false);
-    let mut group_payload = skmsg_payload_from_bytes(encrypted_group);
-    group_payload.enc_index = 1;
-    process_group_classified(
-        &client,
-        Arc::new((*info).clone()),
-        &alice.jid,
-        enc_payload_from_ciphertext(&session),
-        vec![group_payload],
-    )
-    .await;
-    assert_eq!(hook.calls.load(Ordering::Relaxed), 1);
+    deliver(Arc::new((*info).clone())).await;
+    assert_eq!(hook.0.load(Ordering::Relaxed), 1);
     assert_eq!(message_events_for_id(&rx, &info.id), (0, 0));
     assert!(
         !client

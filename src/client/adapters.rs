@@ -191,7 +191,10 @@ impl Client {
     }
 
     /// Force any pending write-behind Signal cache state to the backend,
-    /// returning once the flush completes (or fails).
+    /// returning once the flush completes (or fails). A live receive whose
+    /// plaintexts aren't journaled yet stays out of it, as its message is
+    /// (`message::live_receive`): the flush writes what its addresses held
+    /// before it, and the redelivery decrypts it again if it never is.
     ///
     /// The live receive path schedules a coalesced flush (see `signal_flush.rs`)
     /// instead of writing through, and lease-covered sends do the same. Only a
@@ -247,7 +250,11 @@ impl Client {
     /// turns each redelivery into an ackable duplicate — silent loss for hook
     /// consumers. So in drain mode this routes through the batcher: commit
     /// the pending entries (rows first) and flush under the processing
-    /// permit. Outside the drain it is exactly [`Self::flush_signal_cache`].
+    /// permit. Outside the drain it is exactly [`Self::flush_signal_cache`]:
+    /// every decrypt that isn't under a permit of the current drain pool holds
+    /// its own advances out of every flush until its plaintexts are journaled
+    /// (`Client::drain_covers`, `message::live_receive`), so a live flush
+    /// orders nothing against the stanzas in flight.
     ///
     /// Must NOT be called while holding the processing permit (it acquires
     /// it); permit-holding paths commit via the batcher directly.

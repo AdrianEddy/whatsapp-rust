@@ -2,12 +2,14 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::num::NonZeroU64;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard as SyncMutexGuard, OnceLock, Weak};
 
 use anyhow::Result;
 use async_lock::Mutex;
-use portable_atomic::{AtomicBool, AtomicU64, Ordering};
+use portable_atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use rand::RngExt;
+use smallvec::SmallVec;
 
 use crate::libsignal::protocol::{
     IdentityChange, IdentityKey, ProtocolAddress, PublicKey, SenderKeyRecord, SessionCheckoutKey,
@@ -317,6 +319,211 @@ impl Drop for IdentityContinuityChange<'_> {
         }
         state.active -= 1;
     }
+}
+
+// === Live receives whose plaintexts aren't journaled yet ===
+
+/// Where a live receive stands, kept in [`ReceiveShared`] as its `u8`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum ReceiveOutcome {
+    /// Neither journaled nor abandoned: its claims hold their addresses.
+    Open = 0,
+    /// Its plaintexts are journaled: what it claimed is the addresses' own.
+    Journaled = 1,
+    /// It ended without that: each address gets back what it held before.
+    Abandoned = 2,
+}
+
+/// How long an operation waits on another live receive's claim before it says
+/// so. A diagnostic, not a deadline: the wait goes on until the receive
+/// settles, since proceeding sooner would write over its unjournaled advance.
+#[cfg(not(target_arch = "wasm32"))]
+const CLAIM_WAIT_WARN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Set by a receive that settles, so that the next lock of each store settles
+/// the claims it holds (`settle_claims`); a lock that finds its flag down pays
+/// one atomic load.
+#[derive(Default)]
+struct ReceiveSettlements {
+    sessions: AtomicBool,
+    sender_keys: AtomicBool,
+}
+
+/// What a [`LiveReceiveHold`], its [`ReceiveScope`]s and the claims they made
+/// in the cache share.
+struct ReceiveShared {
+    /// A [`ReceiveOutcome`].
+    outcome: AtomicU8,
+    /// Notified once, when `outcome` leaves [`ReceiveOutcome::Open`].
+    settled: event_listener::Event,
+    settlements: Arc<ReceiveSettlements>,
+    /// The client's runtime, for the timer of a waiter's warning. Native only:
+    /// libsignal's stores reach the claims through their [`ReceiveScope`] and
+    /// are `Send + Sync` on every target, and wasm32's runtime isn't `Send`, so
+    /// a wait there goes on without a warning.
+    #[cfg(not(target_arch = "wasm32"))]
+    runtime: Arc<dyn crate::runtime::Runtime>,
+}
+
+impl ReceiveShared {
+    fn outcome(&self) -> ReceiveOutcome {
+        match self.outcome.load(Ordering::SeqCst) {
+            0 => ReceiveOutcome::Open,
+            1 => ReceiveOutcome::Journaled,
+            _ => ReceiveOutcome::Abandoned,
+        }
+    }
+
+    /// The first settlement wins. The outcome is published before the stores'
+    /// flags and both before the wakeup, so a woken waiter's next lock settles
+    /// the claim it waited for.
+    fn settle(&self, outcome: ReceiveOutcome) {
+        if self
+            .outcome
+            .compare_exchange(
+                ReceiveOutcome::Open as u8,
+                outcome as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.settlements.sessions.store(true, Ordering::SeqCst);
+            self.settlements.sender_keys.store(true, Ordering::SeqCst);
+            self.settled.notify(usize::MAX);
+        }
+    }
+
+    /// Resolves once the receive has settled; `key` is the address or chain
+    /// that waits on it. The listener is registered before the outcome is read
+    /// again, so a settlement racing this either is seen or wakes the listener,
+    /// and only the settlement notifies it. A wait past `CLAIM_WAIT_WARN` is
+    /// logged once (on native targets: `runtime`) and goes on with the same
+    /// listener: the receive's journal write or an earlier plaintext's inbound
+    /// hook may be stalled, and every operation on `key` with it.
+    async fn wait_settled(&self, key: &str) {
+        if self.outcome() != ReceiveOutcome::Open {
+            return;
+        }
+        let listener = self.settled.listen();
+        if self.outcome() != ReceiveOutcome::Open {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let listener = {
+            let mut listener = listener;
+            let warning = self.runtime.sleep(CLAIM_WAIT_WARN);
+            if let futures::future::Either::Left(((), _)) =
+                futures::future::select(&mut listener, warning).await
+            {
+                return;
+            }
+            log::warn!(
+                "Signal state addr#{:016x} still held by a live receive after {CLAIM_WAIT_WARN:?}; its journal write or inbound hook may be stalled",
+                wacore_binary::jid::observe_token(key)
+            );
+            listener
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = key;
+        listener.await;
+    }
+}
+
+/// One live receive's hold on the Signal state its decrypts advance, until the
+/// plaintexts those decrypts produced are journaled.
+///
+/// A decrypt whose stores carry the hold's [`ReceiveScope`] returns its
+/// advanced session record, or stores its group sender key's next iteration,
+/// *claimed* by the receive. A flush writes what the address held before the
+/// receive (only if that was itself not yet stored) and leaves the advance in
+/// memory, so a crash or a kill before the plaintexts' journal rows are durable
+/// finds the old state in the store, and the redelivery decrypts again instead
+/// of as a duplicate the client would acknowledge with nothing committed. Any
+/// other operation on a claimed address waits for the receive to settle (a
+/// decrypt of another receive, a send's encryption, a probe, a deletion), so a
+/// counter lease is never written in a record that also carries an unjournaled
+/// advance, while the receive's own decrypts and stores go on through its
+/// scope. Addresses the receive doesn't hold are never held up, and nothing
+/// waits for receives in general: there is no global barrier. A wait past ten
+/// seconds is logged once (on native targets), naming the address by its
+/// observe token, and goes on: it ends only with the receive.
+///
+/// [`journaled`](Self::journaled) makes every claimed record the address's
+/// own, flushable and visible; [`abandon`](Self::abandon), or dropping the hold
+/// unjournaled, puts back what each address held before the receive, with
+/// the one-time prekey a claimed session consumed kept for the redelivery to
+/// decrypt with. The first of the two wins and the other is a no-op. A lossy
+/// [`SignalStoreCache::clear`] drops the claims with everything else and
+/// abandons their receives, waking what waits on them; what such a receive
+/// stores afterwards under its scope is dropped too, so its redelivery
+/// decrypts from the store again.
+///
+/// The hold covers sessions, sender-key chains and the one-time prekeys their
+/// decrypts consume, not identities: the identity a `pkmsg` saves stays saved
+/// (and flushable) either way. Duplicate detection never reads it, and the
+/// redelivery saves the same key again, so it reports no second change
+/// (unless, after an abandon, a send encrypted with the restored session and
+/// saved that session's older key back meanwhile).
+pub struct LiveReceiveHold {
+    shared: Arc<ReceiveShared>,
+}
+
+impl LiveReceiveHold {
+    /// The tag a receive's session and sender-key stores carry.
+    pub fn scope(&self) -> ReceiveScope {
+        ReceiveScope {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// The receive's plaintexts are journaled (their rows durable, or none
+    /// needed): its claimed records become flushable, and the operations
+    /// waiting on them go on.
+    pub fn journaled(&self) {
+        self.shared.settle(ReceiveOutcome::Journaled);
+    }
+
+    /// The receive ends without its plaintexts journaled: each claimed address
+    /// goes back to what it held before the receive, and the operations waiting
+    /// on it go on.
+    pub fn abandon(&self) {
+        self.shared.settle(ReceiveOutcome::Abandoned);
+    }
+
+    /// Whether the receive is still open: neither journaled nor abandoned.
+    pub fn is_open(&self) -> bool {
+        self.shared.outcome() == ReceiveOutcome::Open
+    }
+}
+
+impl Drop for LiveReceiveHold {
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+/// A [`LiveReceiveHold`]'s tag, carried by the Signal stores its decrypts use:
+/// what they store is claimed by the receive, and what it claimed they reach
+/// without waiting.
+#[derive(Clone)]
+pub struct ReceiveScope {
+    shared: Arc<ReceiveShared>,
+}
+
+impl ReceiveScope {
+    fn holds(&self, receive: &Arc<ReceiveShared>) -> bool {
+        Arc::ptr_eq(&self.shared, receive)
+    }
+}
+
+/// The receive a claim belongs to, unless it is `scope`'s own.
+fn foreign(
+    receive: &Arc<ReceiveShared>,
+    scope: Option<&ReceiveScope>,
+) -> Option<Arc<ReceiveShared>> {
+    (!scope.is_some_and(|scope| scope.holds(receive))).then(|| Arc::clone(receive))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -811,6 +1018,8 @@ pub struct SignalStoreCache {
     /// Per-(group, sender) locks serializing each sender-key chain advance.
     /// Coordination only (like the client session locks): never time-evicted.
     sender_key_locks: Mutex<HashMap<Arc<str>, Arc<Mutex<()>>>>,
+    /// Shared with every [`LiveReceiveHold`] this cache begins.
+    settlements: Arc<ReceiveSettlements>,
     max_entries: usize,
 }
 
@@ -829,29 +1038,56 @@ enum SessionEntry {
         /// A prior encrypt can still need this lease durably published while
         /// the next operation owns the mutable record. Retained only until the
         /// lease is persisted; ordinary covered checkouts remain move-only.
+        /// A claimed slot's checkout (its receive's next decrypt) keeps the
+        /// claim's unstored prior here instead.
         wire_snapshot: Option<Arc<SessionRecord>>,
     },
+    /// A live receive's advanced record, back from its decrypt before the
+    /// plaintext it produced is journaled. `SessionStoreState::claims` holds
+    /// what a flush writes for the address meanwhile and what it reverts to.
+    Unjournaled(Arc<SessionRecord>),
 }
 
 impl SessionEntry {
-    fn flushable_record(&self) -> Option<&Arc<SessionRecord>> {
-        match self {
-            Self::Present(record) => Some(record),
-            Self::CheckedOut { wire_snapshot, .. } => wire_snapshot.as_ref(),
-            Self::Absent => None,
-        }
-    }
-
     fn exists(&self) -> bool {
         matches!(
             self,
             Self::Present(_)
+                | Self::Unjournaled(_)
                 | Self::CheckedOut {
                     had_session: true,
                     ..
                 }
         )
     }
+}
+
+/// A live receive's claim on a session address: its entry is
+/// [`SessionEntry::Unjournaled`], or checked out by the receive's next decrypt.
+struct SessionClaim {
+    receive: Arc<ReceiveShared>,
+    /// The address's record before the receive; `None` when it held none.
+    prior: Option<Arc<SessionRecord>>,
+    /// Whether `prior`, or with no record the address's tombstone, is still to
+    /// be written: a flush writes it as the address's own, and an abandon keeps
+    /// it pending.
+    prior_unstored: bool,
+    /// The one-time prekeys the claimed decrypts consumed: deleted once their
+    /// session is durable if the receive is journaled, kept if it is abandoned.
+    consumed_prekeys: Vec<u32>,
+}
+
+impl SessionClaim {
+    fn flushable(&self) -> Option<&Arc<SessionRecord>> {
+        self.prior.as_ref().filter(|_| self.prior_unstored)
+    }
+}
+
+/// What a decrypt under a receive's scope hands back with its record.
+struct HeldRestore {
+    receive: Arc<ReceiveShared>,
+    /// The checkout's record before the decrypt.
+    replaced: SessionRecord,
 }
 
 /// A transient return value, matched and moved out of by its caller on the
@@ -863,6 +1099,93 @@ enum CachedSessionCheckout {
     Absent(SessionCheckoutKey),
     Busy,
     Present(SessionRecord, SessionCheckoutKey),
+    /// Another receive holds the address: wait for it to settle, then retry.
+    Claimed(Arc<ReceiveShared>),
+}
+
+/// A cold read's step: done, or held up by another receive's claim.
+enum ClaimWait<T> {
+    Done(T),
+    Wait(Arc<ReceiveShared>),
+}
+
+/// A checkout's record and key.
+type CheckedOutSession = (Option<SessionRecord>, SessionCheckoutKey);
+
+/// A checkout's answer from the cache (`Break`), or the checkout key to read
+/// the store with (`Continue`) when the address isn't cached.
+fn cached_checkout(
+    checkout: CachedSessionCheckout,
+) -> Result<ControlFlow<ClaimWait<CheckedOutSession>, SessionCheckoutKey>> {
+    Ok(ControlFlow::Break(match checkout {
+        CachedSessionCheckout::Present(record, key) => ClaimWait::Done((Some(record), key)),
+        CachedSessionCheckout::Absent(key) => ClaimWait::Done((None, key)),
+        CachedSessionCheckout::Claimed(receive) => ClaimWait::Wait(receive),
+        CachedSessionCheckout::Busy => anyhow::bail!("session is already checked out"),
+        CachedSessionCheckout::Missing(key) => return Ok(ControlFlow::Continue(key)),
+    }))
+}
+
+/// A peek's answer from the cache; `None` when the address isn't cached.
+fn cached_peek(
+    state: &mut SessionStoreState,
+    key: &str,
+    scope: Option<&ReceiveScope>,
+) -> Option<ClaimWait<Option<Arc<SessionRecord>>>> {
+    if let Some(receive) = state.claim_conflict(key, scope) {
+        return Some(ClaimWait::Wait(receive));
+    }
+    Some(ClaimWait::Done(match state.cache.get(key)? {
+        SessionEntry::Present(record) | SessionEntry::Unjournaled(record) => {
+            Some(Arc::clone(record))
+        }
+        SessionEntry::Absent | SessionEntry::CheckedOut { .. } => None,
+    }))
+}
+
+/// An existence probe's answer from the cache; `None` when the address isn't
+/// cached.
+fn cached_existence(
+    state: &mut SessionStoreState,
+    key: &str,
+    scope: Option<&ReceiveScope>,
+) -> Option<ClaimWait<bool>> {
+    if let Some(receive) = state.claim_conflict(key, scope) {
+        return Some(ClaimWait::Wait(receive));
+    }
+    Some(ClaimWait::Done(state.cache.get(key)?.exists()))
+}
+
+/// Store a record once no other receive holds the address: into an address
+/// the caller's receive holds, it goes held. A settled receive's claim whose
+/// slot is still out (`claim_conflict`) holds nothing, so a put over that slot
+/// is the address's own record, as over any checked-out slot.
+fn put_session_locked(state: &mut SessionStoreState, address: &str, record: SessionRecord) {
+    if state
+        .claims
+        .get(address)
+        .is_some_and(|claim| claim.receive.outcome() == ReceiveOutcome::Open)
+    {
+        state.put_claimed(address, record);
+    } else {
+        state.put(address, record);
+    }
+}
+
+/// A sender-key read's answer from the cache; `None` when the chain isn't
+/// cached.
+fn cached_sender_key(
+    state: &mut SenderKeyStoreState,
+    key: &str,
+    scope: Option<&ReceiveScope>,
+) -> Option<ClaimWait<Option<Arc<SenderKeyRecord>>>> {
+    if let Some(receive) = state.claim_conflict(key, scope) {
+        return Some(ClaimWait::Wait(receive));
+    }
+    state
+        .cache
+        .get(key)
+        .map(|cached| ClaimWait::Done(cached.clone()))
 }
 
 struct SessionStoreState {
@@ -882,6 +1205,9 @@ struct SessionStoreState {
     /// them or their tombstone. Always a subset of `dirty` + `deleted`, so
     /// eviction can never drop a pending entry.
     reservation_pending: PendingWireGate,
+    /// Addresses a live receive holds ([`LiveReceiveHold`]), each entry
+    /// [`SessionEntry::Unjournaled`] or checked out by that receive.
+    claims: HashMap<Arc<str>, SessionClaim>,
 }
 
 impl SessionStoreState {
@@ -895,6 +1221,7 @@ impl SessionStoreState {
             deleted: HashSet::new(),
             removed_prekeys: HashMap::new(),
             reservation_pending: PendingWireGate::new(),
+            claims: HashMap::new(),
         }
     }
 
@@ -905,6 +1232,41 @@ impl SessionStoreState {
             Some((existing, _)) => existing.clone(),
             None => Arc::from(address),
         }
+    }
+
+    /// What a flush writes for `address`: its record, a checkout's retained
+    /// snapshot, or for an address a receive holds what it held before the
+    /// receive, if that isn't stored yet.
+    fn flushable_record(&self, address: &str) -> Option<&Arc<SessionRecord>> {
+        match self.cache.get(address)? {
+            SessionEntry::Present(record) => Some(record),
+            SessionEntry::CheckedOut { wire_snapshot, .. } => wire_snapshot.as_ref(),
+            SessionEntry::Absent => None,
+            SessionEntry::Unjournaled(_) => self.claims.get(address)?.flushable(),
+        }
+    }
+
+    /// The receive whose claim on `address` holds up an operation under
+    /// `scope`: an open claim of any other receive. A claim whose receive has
+    /// settled holds up nothing: it is applied here, or, while its slot is
+    /// still out with the receive's decrypt (a restore queued, or one a lossy
+    /// clear's generation bump refused), by a later settle once the slot is no
+    /// longer out, and the checked-out slot's ordinary answers apply meanwhile
+    /// (a checkout is busy, a put or a deletion replaces it).
+    fn claim_conflict(
+        &mut self,
+        address: &str,
+        scope: Option<&ReceiveScope>,
+    ) -> Option<Arc<ReceiveShared>> {
+        if self.claims.is_empty() {
+            return None;
+        }
+        let receive = &self.claims.get(address)?.receive;
+        if receive.outcome() == ReceiveOutcome::Open {
+            return foreign(receive, scope);
+        }
+        self.settle_claim(address);
+        None
     }
 
     fn prekey_probe(
@@ -923,7 +1285,9 @@ impl SessionStoreState {
         }
         match self.cache.get(address.as_ref()) {
             Some(SessionEntry::Present(_)) => PrekeyProbe::Durable,
-            Some(SessionEntry::CheckedOut { .. }) => PrekeyProbe::Deferred,
+            Some(SessionEntry::CheckedOut { .. } | SessionEntry::Unjournaled(_)) => {
+                PrekeyProbe::Deferred
+            }
             Some(SessionEntry::Absent) | None => PrekeyProbe::Needed,
         }
     }
@@ -940,8 +1304,12 @@ impl SessionStoreState {
             record.clear_pending_reservation();
             self.reservation_pending.insert(addr.clone());
         }
+        self.put_present(addr, Arc::new(record));
+    }
+
+    fn put_present(&mut self, addr: Arc<str>, record: Arc<SessionRecord>) {
         self.cache
-            .insert(addr.clone(), SessionEntry::Present(Arc::new(record)));
+            .insert(addr.clone(), SessionEntry::Present(record));
         // `deleted` is empty on every ordinary write-back; skip its hash.
         if !self.deleted.is_empty() {
             self.deleted.remove(&addr);
@@ -949,7 +1317,18 @@ impl SessionStoreState {
         self.dirty.insert(addr);
     }
 
-    fn checkout(&mut self, address: &str) -> CachedSessionCheckout {
+    /// A record the receive holding `address` returns stays held, whichever
+    /// path returns it.
+    fn put_claimed(&mut self, address: &str, record: SessionRecord) {
+        let addr = self.key_for(address);
+        self.cache
+            .insert(addr, SessionEntry::Unjournaled(Arc::new(record)));
+    }
+
+    fn checkout(&mut self, address: &str, scope: Option<&ReceiveScope>) -> CachedSessionCheckout {
+        if let Some(receive) = self.claim_conflict(address, scope) {
+            return CachedSessionCheckout::Claimed(receive);
+        }
         let token = NonZeroU64::new(self.next_checkout_token).unwrap_or(NonZeroU64::MIN);
         self.next_checkout_token = self.next_checkout_token.wrapping_add(1);
         if self.next_checkout_token == 0 {
@@ -979,6 +1358,30 @@ impl SessionStoreState {
                     checkout,
                 )
             }
+            // The holding receive's next decrypt (`claim_conflict` let it
+            // through): the claim stays, and its unstored prior stays the
+            // address's flushable record while the record is out.
+            SessionEntry::Unjournaled(_) => {
+                let wire_snapshot = self
+                    .claims
+                    .get(address)
+                    .and_then(SessionClaim::flushable)
+                    .cloned();
+                let SessionEntry::Unjournaled(record) = std::mem::replace(
+                    entry,
+                    SessionEntry::CheckedOut {
+                        had_session: true,
+                        token,
+                        wire_snapshot,
+                    },
+                ) else {
+                    unreachable!()
+                };
+                CachedSessionCheckout::Present(
+                    Arc::try_unwrap(record).unwrap_or_else(|arc| (*arc).clone()),
+                    checkout,
+                )
+            }
             SessionEntry::Absent => {
                 *entry = SessionEntry::CheckedOut {
                     had_session: false,
@@ -988,6 +1391,136 @@ impl SessionStoreState {
                 CachedSessionCheckout::Absent(checkout)
             }
             SessionEntry::CheckedOut { .. } => CachedSessionCheckout::Busy,
+        }
+    }
+
+    /// Return the record of a checked-out slot whose checkout the caller
+    /// matched. A slot a receive holds stays held, whichever path returns its
+    /// record. A record that a decrypt under a receive's scope returns
+    /// (`held`) comes back claimed by that receive, what it replaced kept as
+    /// the address's prior. A receive that has settled meanwhile is applied at
+    /// once.
+    fn restore(
+        &mut self,
+        key: Arc<str>,
+        record: SessionRecord,
+        held: Option<HeldRestore>,
+        had_session: bool,
+        consumed_prekey: Option<u32>,
+    ) {
+        if let Some(claim) = self.claims.get_mut(&key) {
+            claim.consumed_prekeys.extend(consumed_prekey);
+            let settled = claim.receive.outcome() != ReceiveOutcome::Open;
+            self.cache
+                .insert(key.clone(), SessionEntry::Unjournaled(Arc::new(record)));
+            if settled {
+                self.settle_claim(&key);
+            }
+            return;
+        }
+        match held.map(|held| (held.receive.outcome(), held)) {
+            Some((ReceiveOutcome::Open, HeldRestore { receive, replaced })) => {
+                let prior_unstored = self.dirty.contains(&key) || self.deleted.contains(&key);
+                self.claims.insert(
+                    key.clone(),
+                    SessionClaim {
+                        receive,
+                        prior: had_session.then(|| Arc::new(replaced)),
+                        prior_unstored,
+                        consumed_prekeys: consumed_prekey.into_iter().collect(),
+                    },
+                );
+                self.cache
+                    .insert(key, SessionEntry::Unjournaled(Arc::new(record)));
+            }
+            // The receive was abandoned before its decrypt came back (a queued
+            // restore, or a decrypt after a lossy clear abandoned it): the
+            // address keeps what it held, its prekey with it.
+            Some((ReceiveOutcome::Abandoned, HeldRestore { replaced, .. })) => {
+                let entry = if had_session {
+                    SessionEntry::Present(Arc::new(replaced))
+                } else {
+                    SessionEntry::Absent
+                };
+                self.cache.insert(key, entry);
+            }
+            // Unheld, or held by a receive journaled before its decrypt came
+            // back: the record is the address's own.
+            None | Some((ReceiveOutcome::Journaled, _)) => {
+                if let Some(id) = consumed_prekey {
+                    // A fresh Arc distinguishes reconsumption from an older flush
+                    // snapshot even when the logical address is unchanged.
+                    self.removed_prekeys.insert(id, Arc::from(key.as_ref()));
+                }
+                self.put_with_key(key, record);
+            }
+        }
+    }
+
+    /// Apply the claims of every receive that has settled (the first lock of
+    /// the store after a settlement runs this). The claims are the addresses
+    /// of the receives in flight, a handful, so their keys collect inline.
+    fn settle_claims(&mut self) {
+        let settled: SmallVec<[Arc<str>; 4]> = self
+            .claims
+            .iter()
+            .filter(|(_, claim)| claim.receive.outcome() != ReceiveOutcome::Open)
+            .map(|(key, _)| Arc::clone(key))
+            .collect();
+        for key in settled {
+            self.settle_claim(&key);
+        }
+    }
+
+    /// Apply the outcome of the claim on `address`, whose receive has settled:
+    /// a journaled receive's record becomes the address's own (dirty, its lease
+    /// taken over by the wire gate, the prekeys it consumed queued for deletion
+    /// once it is durable); an abandoned one's prior comes back as it was. A
+    /// slot still out with its receive's decrypt settles once it is back.
+    fn settle_claim(&mut self, address: &str) {
+        let Some(entry) = self.cache.get_mut(address) else {
+            self.claims.remove(address);
+            return;
+        };
+        if matches!(entry, SessionEntry::CheckedOut { .. }) {
+            return;
+        }
+        let Some((key, claim)) = self.claims.remove_entry(address) else {
+            return;
+        };
+        if !matches!(entry, SessionEntry::Unjournaled(_)) {
+            // A put or a deletion replaced the slot while it was out with the
+            // settled receive's decrypt (`claim_conflict` let it through): what
+            // it stored stands, and nothing is left to settle.
+            return;
+        }
+        match claim.receive.outcome() {
+            ReceiveOutcome::Journaled => {
+                let SessionEntry::Unjournaled(mut record) =
+                    std::mem::replace(entry, SessionEntry::Absent)
+                else {
+                    unreachable!()
+                };
+                if record.has_pending_reservation() {
+                    Arc::make_mut(&mut record).clear_pending_reservation();
+                    self.reservation_pending.insert(key.clone());
+                }
+                for id in claim.consumed_prekeys {
+                    self.removed_prekeys.insert(id, Arc::from(key.as_ref()));
+                }
+                self.put_present(key, record);
+            }
+            ReceiveOutcome::Abandoned => {
+                // `dirty` and `deleted` still say whether the prior is stored.
+                *entry = match claim.prior {
+                    Some(prior) => SessionEntry::Present(prior),
+                    None => SessionEntry::Absent,
+                };
+            }
+            // Only a settled receive's claim is settled; an open one stays.
+            ReceiveOutcome::Open => {
+                self.claims.insert(key, claim);
+            }
         }
     }
 
@@ -1002,14 +1535,23 @@ impl SessionStoreState {
         self.cache.clear();
         self.dirty.clear();
         self.deleted.clear();
+        // What each claim's receive held goes with the cache, so the receive
+        // is abandoned: what waits on it wakes to find the address free.
+        for (_, claim) in self.claims.drain() {
+            claim.receive.settle(ReceiveOutcome::Abandoned);
+        }
         // Lossy callers have removed the transport; clean callers require no
         // pending gate before preserving exact-reload trust.
         self.reservation_pending.clear();
     }
 
     fn clear_clean_entries(&mut self) {
-        self.cache
-            .retain(|_, entry| matches!(entry, SessionEntry::CheckedOut { .. }));
+        self.cache.retain(|_, entry| {
+            matches!(
+                entry,
+                SessionEntry::CheckedOut { .. } | SessionEntry::Unjournaled(_)
+            )
+        });
         // Teardown drops nearly every entry at once and is not a hot path, so
         // settle the user superset here instead of letting it drift until the
         // watermark rebuild.
@@ -1042,7 +1584,7 @@ impl SessionStoreState {
                 continue;
             }
             let negative = match v {
-                SessionEntry::CheckedOut { .. } => continue,
+                SessionEntry::CheckedOut { .. } | SessionEntry::Unjournaled(_) => continue,
                 SessionEntry::Absent => true,
                 SessionEntry::Present(_) => false,
             };
@@ -1063,6 +1605,7 @@ struct PendingSessionRestore {
     had_session: bool,
     completion: Option<Arc<AtomicBool>>,
     consumed_prekey: Option<u32>,
+    held: Option<HeldRestore>,
 }
 
 // === Sender key object cache (same pattern as sessions) ===
@@ -1085,6 +1628,42 @@ struct SenderKeyStoreState {
     /// distribution here so a retry cannot emit ciphertext for an
     /// undistributed key.
     pending_distributions: HashMap<Arc<str>, Arc<[u8]>>,
+    /// Chains a live receive holds ([`LiveReceiveHold`]): the cache holds the
+    /// receive's record, this what the chain held before it. A held chain
+    /// stays in `dirty`, so eviction and `clear_after_flush` keep it.
+    claims: HashMap<Arc<str>, SenderKeyClaim>,
+}
+
+/// A live receive's claim on a sender-key chain.
+struct SenderKeyClaim {
+    receive: Arc<ReceiveShared>,
+    prior: SenderKeyPrior,
+}
+
+/// What a held chain held before the receive.
+enum SenderKeyPrior {
+    /// Nothing cached: the store has it, and an abandon forgets the chain.
+    Uncached,
+    /// The cached value (`None`: deleted); while `unstored`, a flush writes it
+    /// as the chain's own, and an abandon keeps it pending.
+    Cached {
+        value: Option<Arc<SenderKeyRecord>>,
+        unstored: bool,
+    },
+}
+
+impl SenderKeyClaim {
+    /// What a flush writes for the chain: `None` for nothing, `Some(None)` for
+    /// its deletion.
+    fn flushable(&self) -> Option<Option<&Arc<SenderKeyRecord>>> {
+        match &self.prior {
+            SenderKeyPrior::Cached {
+                value,
+                unstored: true,
+            } => Some(value.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 impl SenderKeyStoreState {
@@ -1095,6 +1674,100 @@ impl SenderKeyStoreState {
             dirty: HashSet::new(),
             wire_gate_pending: PendingWireGate::new(),
             pending_distributions: HashMap::new(),
+            claims: HashMap::new(),
+        }
+    }
+
+    /// As [`SessionStoreState::claim_conflict`], for a chain.
+    fn claim_conflict(
+        &mut self,
+        address: &str,
+        scope: Option<&ReceiveScope>,
+    ) -> Option<Arc<ReceiveShared>> {
+        if self.claims.is_empty() {
+            return None;
+        }
+        let receive = &self.claims.get(address)?.receive;
+        if receive.outcome() == ReceiveOutcome::Open {
+            return foreign(receive, scope);
+        }
+        // A chain has no checked-out state: this always applies the claim.
+        self.settle_claim(address);
+        None
+    }
+
+    /// Store a receive's record for the chain. Under an open receive's scope
+    /// the chain becomes its claim, what it held kept as the prior (a chain
+    /// it already holds keeps its prior); under an abandoned receive's
+    /// nothing is stored, since nothing will journal it.
+    fn put_in(&mut self, address: &str, record: SenderKeyRecord, scope: Option<&ReceiveScope>) {
+        if let Some(scope) = scope {
+            match scope.shared.outcome() {
+                ReceiveOutcome::Open if !self.claims.contains_key(address) => {
+                    let prior = match self.cache.get(address) {
+                        None => SenderKeyPrior::Uncached,
+                        Some(value) => SenderKeyPrior::Cached {
+                            value: value.clone(),
+                            unstored: self.dirty.contains(address),
+                        },
+                    };
+                    let addr = self.key_for(address);
+                    self.claims.insert(
+                        addr,
+                        SenderKeyClaim {
+                            receive: Arc::clone(&scope.shared),
+                            prior,
+                        },
+                    );
+                }
+                ReceiveOutcome::Abandoned => return,
+                // A chain it holds keeps its prior; once it is journaled, the
+                // record is the chain's own.
+                ReceiveOutcome::Open | ReceiveOutcome::Journaled => {}
+            }
+        }
+        self.put(address, record);
+    }
+
+    /// Apply the claims of every receive that has settled (their keys collected
+    /// inline, as the sessions' are).
+    fn settle_claims(&mut self) {
+        let settled: SmallVec<[Arc<str>; 4]> = self
+            .claims
+            .iter()
+            .filter(|(_, claim)| claim.receive.outcome() != ReceiveOutcome::Open)
+            .map(|(key, _)| Arc::clone(key))
+            .collect();
+        for key in settled {
+            self.settle_claim(&key);
+        }
+    }
+
+    /// Apply the outcome of the claim on `address`, whose receive has settled:
+    /// a journaled receive's record stays as the chain's own (dirty); an
+    /// abandoned one's prior comes back as it was.
+    fn settle_claim(&mut self, address: &str) {
+        let Some((key, claim)) = self.claims.remove_entry(address) else {
+            return;
+        };
+        match claim.receive.outcome() {
+            ReceiveOutcome::Journaled => {}
+            ReceiveOutcome::Abandoned => match claim.prior {
+                SenderKeyPrior::Uncached => {
+                    self.cache.remove(&key);
+                    self.dirty.remove(&key);
+                }
+                SenderKeyPrior::Cached { value, unstored } => {
+                    if !unstored {
+                        self.dirty.remove(&key);
+                    }
+                    self.cache.insert(key, value);
+                }
+            },
+            // Only a settled receive's claim is settled; an open one stays.
+            ReceiveOutcome::Open => {
+                self.claims.insert(key, claim);
+            }
         }
     }
 
@@ -1135,6 +1808,12 @@ impl SenderKeyStoreState {
         self.dirty.clear();
         self.wire_gate_pending.clear();
         self.pending_distributions.clear();
+        // As the sessions' lossy clear: each claim's receive is abandoned, and
+        // what waits on it wakes. `clear_after_flush` clears only with nothing
+        // dirty, and a held chain is dirty, so there it drops no claim.
+        for (_, claim) in self.claims.drain() {
+            claim.receive.settle(ReceiveOutcome::Abandoned);
+        }
     }
 
     fn discard(&mut self, incarnation: StoreIncarnation) {
@@ -1248,7 +1927,26 @@ impl SignalStoreCache {
             sender_keys: Mutex::new(sender_keys),
             has_pending_sender_key_distributions: AtomicBool::new(false),
             sender_key_locks: Mutex::new(HashMap::new()),
+            settlements: Arc::new(ReceiveSettlements::default()),
             max_entries,
+        }
+    }
+
+    /// Begin a live receive's hold on what its decrypts advance
+    /// ([`LiveReceiveHold`]). `runtime` is the client's: an operation that
+    /// waits on the hold's claims takes the timer of its warning from it (on
+    /// native targets; wasm32's runtime isn't `Send`, and the claims are).
+    pub fn begin_live_receive(&self, runtime: Arc<dyn crate::runtime::Runtime>) -> LiveReceiveHold {
+        #[cfg(target_arch = "wasm32")]
+        let _ = runtime;
+        LiveReceiveHold {
+            shared: Arc::new(ReceiveShared {
+                outcome: AtomicU8::new(ReceiveOutcome::Open as u8),
+                settled: event_listener::Event::new(),
+                settlements: Arc::clone(&self.settlements),
+                #[cfg(not(target_arch = "wasm32"))]
+                runtime,
+            }),
         }
     }
 
@@ -1270,6 +1968,7 @@ impl SignalStoreCache {
             had_session,
             completion,
             consumed_prekey,
+            held,
         } in pending.drain(..)
         {
             let key = if checkout.generation() == state.checkout_generation
@@ -1291,10 +1990,7 @@ impl SignalStoreCache {
             let restored = key.is_some();
             match (key, record) {
                 (Some(key), Some(record)) => {
-                    if let Some(id) = consumed_prekey {
-                        state.removed_prekeys.insert(id, address.clone());
-                    }
-                    state.put_with_key(key, record);
+                    state.restore(key, record, held, had_session, consumed_prekey);
                 }
                 (Some(key), None) => {
                     state.cache.insert(key, SessionEntry::Absent);
@@ -1313,13 +2009,37 @@ impl SignalStoreCache {
     async fn lock_sessions(&self) -> async_lock::MutexGuard<'_, SessionStoreState> {
         let mut state = self.sessions.lock().await;
         self.drain_session_restores(&mut state);
+        self.settle_session_claims(&mut state);
         state
     }
 
     fn try_lock_sessions(&self) -> Option<async_lock::MutexGuard<'_, SessionStoreState>> {
         let mut state = self.sessions.try_lock()?;
         self.drain_session_restores(&mut state);
+        self.settle_session_claims(&mut state);
         Some(state)
+    }
+
+    /// After a receive settled, apply its claims on the sessions: the first
+    /// lock takes the flag down and settles every claim whose receive has.
+    fn settle_session_claims(&self, state: &mut SessionStoreState) {
+        if self.settlements.sessions.load(Ordering::Acquire)
+            && self.settlements.sessions.swap(false, Ordering::SeqCst)
+        {
+            state.settle_claims();
+        }
+    }
+
+    /// The sender-key store's lock, with the claims of settled receives
+    /// applied first.
+    async fn lock_sender_keys(&self) -> async_lock::MutexGuard<'_, SenderKeyStoreState> {
+        let mut state = self.sender_keys.lock().await;
+        if self.settlements.sender_keys.load(Ordering::Acquire)
+            && self.settlements.sender_keys.swap(false, Ordering::SeqCst)
+        {
+            state.settle_claims();
+        }
+        state
     }
 
     /// A cancelled owner must return its record without awaiting the contested cache lock.
@@ -1339,6 +2059,56 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         record: SessionRecord,
+        checkout: SessionCheckoutKey,
+        had_session: bool,
+        consumed_prekey: Option<u32>,
+    ) -> SessionCheckoutStoreResult {
+        self.restore_checkout(
+            address,
+            record,
+            None,
+            checkout,
+            had_session,
+            consumed_prekey,
+        )
+    }
+
+    /// [`Self::restore_session_with_consumed_prekey`] for a decrypt under the
+    /// scope of a live receive ([`LiveReceiveHold`]): the record comes back
+    /// claimed by that receive, and `replaced`, the checkout's record before the
+    /// decrypt, is what a flush writes for the address meanwhile (if it isn't
+    /// stored yet) and what an abandon puts back.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_session_held(
+        &self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        replaced: SessionRecord,
+        checkout: SessionCheckoutKey,
+        had_session: bool,
+        consumed_prekey: Option<u32>,
+        scope: &ReceiveScope,
+    ) -> SessionCheckoutStoreResult {
+        let held = HeldRestore {
+            receive: Arc::clone(&scope.shared),
+            replaced,
+        };
+        self.restore_checkout(
+            address,
+            record,
+            Some(held),
+            checkout,
+            had_session,
+            consumed_prekey,
+        )
+    }
+
+    fn restore_checkout(
+        &self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        held: Option<HeldRestore>,
         checkout: SessionCheckoutKey,
         had_session: bool,
         consumed_prekey: Option<u32>,
@@ -1367,14 +2137,7 @@ impl SignalStoreCache {
                 return SessionCheckoutStoreResult::Rejected;
             }
             let key = key.clone();
-            if let Some(id) = consumed_prekey {
-                // A fresh Arc distinguishes reconsumption from an older flush
-                // snapshot even when the logical address is unchanged.
-                state
-                    .removed_prekeys
-                    .insert(id, Arc::from(address.as_str()));
-            }
-            state.put_with_key(key, record);
+            state.restore(key, record, held, had_session, consumed_prekey);
             state.evict_if_needed(self.max_entries);
             return SessionCheckoutStoreResult::Stored;
         }
@@ -1391,6 +2154,7 @@ impl SignalStoreCache {
             had_session,
             completion: Some(completion.clone()),
             consumed_prekey,
+            held,
         });
         self.has_pending_session_restores
             .store(true, Ordering::Release);
@@ -1413,6 +2177,7 @@ impl SignalStoreCache {
                     had_session: false,
                     completion: None,
                     consumed_prekey: None,
+                    held: None,
                 });
                 self.has_pending_session_restores
                     .store(true, Ordering::Release);
@@ -1592,38 +2357,58 @@ impl SignalStoreCache {
     }
 
     /// The checkout key rejects stale owners and owners from before a lossy reset.
+    /// An address a live receive holds ([`LiveReceiveHold`]) is checked out once
+    /// that receive has settled.
     #[doc(hidden)]
     pub async fn checkout_session(
         &self,
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
     ) -> Result<(Option<SessionRecord>, SessionCheckoutKey)> {
-        let key = address.as_str();
+        self.checkout_session_in(address, backend, None).await
+    }
+
+    /// [`Self::checkout_session`] for a store under a live receive's `scope`:
+    /// an address that receive holds is checked out at once (its next decrypt),
+    /// one another receive holds once that receive has settled.
+    #[doc(hidden)]
+    pub async fn checkout_session_in(
+        &self,
+        address: &ProtocolAddress,
+        backend: &dyn SignalStore,
+        scope: Option<&ReceiveScope>,
+    ) -> Result<(Option<SessionRecord>, SessionCheckoutKey)> {
+        loop {
+            match self
+                .checkout_session_once(address.as_str(), backend, scope)
+                .await?
+            {
+                ClaimWait::Done(checkout) => return Ok(checkout),
+                ClaimWait::Wait(receive) => receive.wait_settled(address.as_str()).await,
+            }
+        }
+    }
+
+    async fn checkout_session_once(
+        &self,
+        key: &str,
+        backend: &dyn SignalStore,
+        scope: Option<&ReceiveScope>,
+    ) -> Result<ClaimWait<(Option<SessionRecord>, SessionCheckoutKey)>> {
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
                 let mut state = self.lock_sessions().await;
-                match state.checkout(key) {
-                    CachedSessionCheckout::Present(record, checkout) => {
-                        return Ok((Some(record), checkout));
-                    }
-                    CachedSessionCheckout::Absent(checkout) => return Ok((None, checkout)),
-                    CachedSessionCheckout::Busy => {
-                        anyhow::bail!("session is already checked out")
-                    }
-                    CachedSessionCheckout::Missing(_) => {}
+                if let ControlFlow::Break(answer) = cached_checkout(state.checkout(key, scope))? {
+                    return Ok(answer);
                 }
                 (state.incarnation, state.cache.removal_seq())
             };
             // Backend I/O outside the lock
             let backend_result = backend.get_session(key).await?;
             let mut state = self.lock_sessions().await;
-            let checkout = match state.checkout(key) {
-                CachedSessionCheckout::Present(record, checkout) => {
-                    return Ok((Some(record), checkout));
-                }
-                CachedSessionCheckout::Absent(checkout) => return Ok((None, checkout)),
-                CachedSessionCheckout::Busy => anyhow::bail!("session is already checked out"),
-                CachedSessionCheckout::Missing(checkout) => checkout,
+            let checkout = match cached_checkout(state.checkout(key, scope))? {
+                ControlFlow::Break(answer) => return Ok(answer),
+                ControlFlow::Continue(checkout) => checkout,
             };
             // See `UserIndexedCache::removal_seq`: absence alone cannot rule
             // out a newer record written and dropped behind us, whose chain
@@ -1631,26 +2416,27 @@ impl SignalStoreCache {
             if state.incarnation != incarnation || state.cache.removed_since(key, since) {
                 continue;
             }
-            return Ok(self.checkout_loaded_session(
+            return Ok(ClaimWait::Done(self.checkout_loaded_session(
                 &mut state,
                 key,
                 backend_result.as_deref(),
                 checkout,
-            ));
+            )));
         }
 
         // Repeatedly raced. Read under the lock, which cannot be raced at all.
         let mut state = self.lock_sessions().await;
-        let checkout = match state.checkout(key) {
-            CachedSessionCheckout::Present(record, checkout) => {
-                return Ok((Some(record), checkout));
-            }
-            CachedSessionCheckout::Absent(checkout) => return Ok((None, checkout)),
-            CachedSessionCheckout::Busy => anyhow::bail!("session is already checked out"),
-            CachedSessionCheckout::Missing(checkout) => checkout,
+        let checkout = match cached_checkout(state.checkout(key, scope))? {
+            ControlFlow::Break(answer) => return Ok(answer),
+            ControlFlow::Continue(checkout) => checkout,
         };
         let backend_result = backend.get_session(key).await?;
-        Ok(self.checkout_loaded_session(&mut state, key, backend_result.as_deref(), checkout))
+        Ok(ClaimWait::Done(self.checkout_loaded_session(
+            &mut state,
+            key,
+            backend_result.as_deref(),
+            checkout,
+        )))
     }
 
     /// Decode what a cold checkout fetched and leave the address checked out by it.
@@ -1681,63 +2467,103 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
     ) -> Option<Result<(Option<SessionRecord>, SessionCheckoutKey)>> {
+        self.try_checkout_session_in(address, None)
+    }
+
+    /// [`Self::try_checkout_session`] under a live receive's `scope`
+    /// ([`Self::checkout_session_in`]); an address another receive holds is
+    /// left to the async path, which waits for it.
+    #[doc(hidden)]
+    pub fn try_checkout_session_in(
+        &self,
+        address: &ProtocolAddress,
+        scope: Option<&ReceiveScope>,
+    ) -> Option<Result<(Option<SessionRecord>, SessionCheckoutKey)>> {
         let mut state = self.try_lock_sessions()?;
-        match state.checkout(address.as_str()) {
+        match state.checkout(address.as_str(), scope) {
             CachedSessionCheckout::Present(record, checkout) => Some(Ok((Some(record), checkout))),
             CachedSessionCheckout::Absent(checkout) => Some(Ok((None, checkout))),
             CachedSessionCheckout::Busy => {
                 Some(Err(anyhow::anyhow!("session is already checked out")))
             }
-            CachedSessionCheckout::Missing(_) => None,
+            CachedSessionCheckout::Missing(_) | CachedSessionCheckout::Claimed(_) => None,
         }
     }
 
     /// Non-destructive read. Clones the session without removing it from
     /// cache. Use for inspection-only paths (retry, LID migration checks).
+    /// An address a live receive holds is read once that receive has settled.
     pub async fn peek_session(
         &self,
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
     ) -> Result<Option<Arc<SessionRecord>>> {
-        let key = address.as_str();
+        self.peek_session_in(address, backend, None).await
+    }
+
+    /// [`Self::peek_session`] under a live receive's `scope`: an address that
+    /// receive holds reads its advanced record.
+    #[doc(hidden)]
+    pub async fn peek_session_in(
+        &self,
+        address: &ProtocolAddress,
+        backend: &dyn SignalStore,
+        scope: Option<&ReceiveScope>,
+    ) -> Result<Option<Arc<SessionRecord>>> {
+        loop {
+            match self
+                .peek_session_once(address.as_str(), backend, scope)
+                .await?
+            {
+                ClaimWait::Done(record) => return Ok(record),
+                ClaimWait::Wait(receive) => receive.wait_settled(address.as_str()).await,
+            }
+        }
+    }
+
+    async fn peek_session_once(
+        &self,
+        key: &str,
+        backend: &dyn SignalStore,
+        scope: Option<&ReceiveScope>,
+    ) -> Result<ClaimWait<Option<Arc<SessionRecord>>>> {
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
-                let state = self.lock_sessions().await;
-                if let Some(entry) = state.cache.get(key) {
-                    return match entry {
-                        SessionEntry::Present(record) => Ok(Some(record.clone())),
-                        SessionEntry::Absent | SessionEntry::CheckedOut { .. } => Ok(None),
-                    };
+                let mut state = self.lock_sessions().await;
+                if let Some(answer) = cached_peek(&mut state, key, scope) {
+                    return Ok(answer);
                 }
                 (state.incarnation, state.cache.removal_seq())
             };
             // Backend I/O outside the lock
             let backend_result = backend.get_session(key).await?;
             let mut state = self.lock_sessions().await;
-            if let Some(entry) = state.cache.get(key) {
-                return match entry {
-                    SessionEntry::Present(record) => Ok(Some(record.clone())),
-                    SessionEntry::Absent | SessionEntry::CheckedOut { .. } => Ok(None),
-                };
+            if let Some(answer) = cached_peek(&mut state, key, scope) {
+                return Ok(answer);
             }
             // Same stamp as the checkout above (`UserIndexedCache::removal_seq`):
             // a stale record cached here is what the next checkout hands over.
             if state.incarnation != incarnation || state.cache.removed_since(key, since) {
                 continue;
             }
-            return Ok(self.install_loaded_session(&mut state, key, backend_result.as_deref()));
+            return Ok(ClaimWait::Done(self.install_loaded_session(
+                &mut state,
+                key,
+                backend_result.as_deref(),
+            )));
         }
 
         // Repeatedly raced. Read under the lock, which cannot be raced at all.
         let mut state = self.lock_sessions().await;
-        if let Some(entry) = state.cache.get(key) {
-            return match entry {
-                SessionEntry::Present(record) => Ok(Some(record.clone())),
-                SessionEntry::Absent | SessionEntry::CheckedOut { .. } => Ok(None),
-            };
+        if let Some(answer) = cached_peek(&mut state, key, scope) {
+            return Ok(answer);
         }
         let backend_result = backend.get_session(key).await?;
-        Ok(self.install_loaded_session(&mut state, key, backend_result.as_deref()))
+        Ok(ClaimWait::Done(self.install_loaded_session(
+            &mut state,
+            key,
+            backend_result.as_deref(),
+        )))
     }
 
     /// Decode what a cold read fetched and cache it, positively or negatively.
@@ -1759,10 +2585,32 @@ impl SignalStoreCache {
         record
     }
 
+    /// Store a session record. Into an address a live receive holds, it goes
+    /// once that receive has settled.
     pub async fn put_session(&self, address: &ProtocolAddress, record: SessionRecord) {
-        let mut state = self.lock_sessions().await;
-        state.put(address.as_str(), record);
-        state.evict_if_needed(self.max_entries);
+        self.put_session_in(address, record, None).await;
+    }
+
+    /// [`Self::put_session`] under a live receive's `scope`: into an address
+    /// that receive holds, the record goes held.
+    #[doc(hidden)]
+    pub async fn put_session_in(
+        &self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        scope: Option<&ReceiveScope>,
+    ) {
+        loop {
+            let mut state = self.lock_sessions().await;
+            if let Some(receive) = state.claim_conflict(address.as_str(), scope) {
+                drop(state);
+                receive.wait_settled(address.as_str()).await;
+                continue;
+            }
+            put_session_locked(&mut state, address.as_str(), record);
+            state.evict_if_needed(self.max_entries);
+            return;
+        }
     }
 
     /// Non-blocking [`Self::put_session`]: completes synchronously when the
@@ -1777,27 +2625,66 @@ impl SignalStoreCache {
         address: &ProtocolAddress,
         record: SessionRecord,
     ) -> core::result::Result<(), SessionRecord> {
-        match self.try_lock_sessions() {
-            Some(mut state) => {
-                state.put(address.as_str(), record);
-                state.evict_if_needed(self.max_entries);
-                Ok(())
-            }
-            None => Err(record),
+        self.try_put_session_in(address, record, None)
+    }
+
+    /// [`Self::try_put_session`] under a live receive's `scope`
+    /// ([`Self::put_session_in`]); an address another receive holds returns
+    /// the record, for the async path, which waits.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn try_put_session_in(
+        &self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        scope: Option<&ReceiveScope>,
+    ) -> core::result::Result<(), SessionRecord> {
+        let Some(mut state) = self.try_lock_sessions() else {
+            return Err(record);
+        };
+        if state.claim_conflict(address.as_str(), scope).is_some() {
+            return Err(record);
         }
+        put_session_locked(&mut state, address.as_str(), record);
+        state.evict_if_needed(self.max_entries);
+        Ok(())
     }
 
     /// Non-blocking [`Self::has_session`] restricted to what the cache already
     /// knows: `Some` only when the lock is free AND the entry is cached;
     /// `None` sends the caller to the async path (backend consult).
     pub fn try_has_session(&self, address: &ProtocolAddress) -> Option<bool> {
-        let state = self.try_lock_sessions()?;
+        self.try_has_session_in(address, None)
+    }
+
+    /// [`Self::try_has_session`] under a live receive's `scope`; an address
+    /// another receive holds is left to the async path, which waits for it.
+    #[doc(hidden)]
+    pub fn try_has_session_in(
+        &self,
+        address: &ProtocolAddress,
+        scope: Option<&ReceiveScope>,
+    ) -> Option<bool> {
+        let mut state = self.try_lock_sessions()?;
+        if state.claim_conflict(address.as_str(), scope).is_some() {
+            return None;
+        }
         state.cache.get(address.as_str()).map(SessionEntry::exists)
     }
 
+    /// Delete a session. An address a live receive holds is deleted once that
+    /// receive has settled.
     pub async fn delete_session(&self, address: &ProtocolAddress) {
-        let mut state = self.lock_sessions().await;
-        state.delete(address.as_str());
+        loop {
+            let mut state = self.lock_sessions().await;
+            if let Some(receive) = state.claim_conflict(address.as_str(), None) {
+                drop(state);
+                receive.wait_settled(address.as_str()).await;
+                continue;
+            }
+            state.delete(address.as_str());
+            return;
+        }
     }
 
     /// Non-destructive existence check; an empty checkout remains absent.
@@ -1809,26 +2696,55 @@ impl SignalStoreCache {
     /// [`Self::checkout_session`] will then discard skips the recovery, and the
     /// send fails or silently drops that recipient from the fan-out. The decode
     /// is not wasted work either, since the record it produces is cached for
-    /// the checkout that follows.
+    /// the checkout that follows. An address a live receive holds is probed
+    /// once that receive has settled.
     pub async fn has_session(
         &self,
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
     ) -> Result<bool> {
-        let key = address.as_str();
+        self.has_session_in(address, backend, None).await
+    }
+
+    /// [`Self::has_session`] under a live receive's `scope`: an address that
+    /// receive holds is answered from its advanced record.
+    #[doc(hidden)]
+    pub async fn has_session_in(
+        &self,
+        address: &ProtocolAddress,
+        backend: &dyn SignalStore,
+        scope: Option<&ReceiveScope>,
+    ) -> Result<bool> {
+        loop {
+            match self
+                .has_session_once(address.as_str(), backend, scope)
+                .await?
+            {
+                ClaimWait::Done(exists) => return Ok(exists),
+                ClaimWait::Wait(receive) => receive.wait_settled(address.as_str()).await,
+            }
+        }
+    }
+
+    async fn has_session_once(
+        &self,
+        key: &str,
+        backend: &dyn SignalStore,
+        scope: Option<&ReceiveScope>,
+    ) -> Result<ClaimWait<bool>> {
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
-                let state = self.lock_sessions().await;
-                if let Some(entry) = state.cache.get(key) {
-                    return Ok(entry.exists());
+                let mut state = self.lock_sessions().await;
+                if let Some(answer) = cached_existence(&mut state, key, scope) {
+                    return Ok(answer);
                 }
                 (state.incarnation, state.cache.removal_seq())
             };
             // Backend I/O outside the lock
             let backend_result = backend.get_session(key).await?;
             let mut state = self.lock_sessions().await;
-            if let Some(entry) = state.cache.get(key) {
-                return Ok(entry.exists());
+            if let Some(answer) = cached_existence(&mut state, key, scope) {
+                return Ok(answer);
             }
             // The probe caches the record it decoded, so `peek_session`'s
             // reasoning applies; a negative answer over a session that now
@@ -1836,20 +2752,22 @@ impl SignalStoreCache {
             if state.incarnation != incarnation || state.cache.removed_since(key, since) {
                 continue;
             }
-            return Ok(self
-                .install_loaded_session(&mut state, key, backend_result.as_deref())
-                .is_some());
+            return Ok(ClaimWait::Done(
+                self.install_loaded_session(&mut state, key, backend_result.as_deref())
+                    .is_some(),
+            ));
         }
 
         // Repeatedly raced. Read under the lock, which cannot be raced at all.
         let mut state = self.lock_sessions().await;
-        if let Some(entry) = state.cache.get(key) {
-            return Ok(entry.exists());
+        if let Some(answer) = cached_existence(&mut state, key, scope) {
+            return Ok(answer);
         }
         let backend_result = backend.get_session(key).await?;
-        Ok(self
-            .install_loaded_session(&mut state, key, backend_result.as_deref())
-            .is_some())
+        Ok(ClaimWait::Done(
+            self.install_loaded_session(&mut state, key, backend_result.as_deref())
+                .is_some(),
+        ))
     }
 
     /// Fault a send's candidate session addresses into the cache in one backend
@@ -2491,17 +3409,47 @@ impl SignalStoreCache {
     /// is a refcount bump, not a deep clone of the message-key backlog. Callers
     /// that need to mutate clone the inner record (e.g. via the trait
     /// `load_sender_key`), so the cache copy is never mutated through this handle.
+    /// A chain a live receive holds ([`LiveReceiveHold`]) is read once that
+    /// receive has settled.
     pub async fn get_sender_key(
         &self,
         name: &SenderKeyName,
         backend: &dyn SignalStore,
     ) -> Result<Option<Arc<SenderKeyRecord>>> {
-        let key = name.cache_key();
+        self.get_sender_key_in(name, backend, None).await
+    }
+
+    /// [`Self::get_sender_key`] under a live receive's `scope`: a chain that
+    /// receive holds reads its record at once.
+    #[doc(hidden)]
+    pub async fn get_sender_key_in(
+        &self,
+        name: &SenderKeyName,
+        backend: &dyn SignalStore,
+        scope: Option<&ReceiveScope>,
+    ) -> Result<Option<Arc<SenderKeyRecord>>> {
+        loop {
+            match self
+                .get_sender_key_once(name.cache_key(), backend, scope)
+                .await?
+            {
+                ClaimWait::Done(record) => return Ok(record),
+                ClaimWait::Wait(receive) => receive.wait_settled(name.cache_key()).await,
+            }
+        }
+    }
+
+    async fn get_sender_key_once(
+        &self,
+        key: &str,
+        backend: &dyn SignalStore,
+        scope: Option<&ReceiveScope>,
+    ) -> Result<ClaimWait<Option<Arc<SenderKeyRecord>>>> {
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
-                let state = self.sender_keys.lock().await;
-                if let Some(cached) = state.cache.get(key) {
-                    return Ok(cached.clone());
+                let mut state = self.lock_sender_keys().await;
+                if let Some(answer) = cached_sender_key(&mut state, key, scope) {
+                    return Ok(answer);
                 }
                 (state.incarnation, state.cache.removal_seq())
             };
@@ -2520,12 +3468,12 @@ impl SignalStoreCache {
                     Err(error) => Err(anyhow::Error::from(error)),
                 };
 
-            let mut state = self.sender_keys.lock().await;
+            let mut state = self.lock_sender_keys().await;
             // A put or delete that landed while we awaited describes the chain
             // more recently than the bytes we read, so it wins; we would
             // otherwise resurrect a deleted chain or undo a fresher iteration.
-            if let Some(cached) = state.cache.get(key) {
-                return Ok(cached.clone());
+            if let Some(answer) = cached_sender_key(&mut state, key, scope) {
+                return Ok(answer);
             }
             // Still absent, but that is only trustworthy if this key was not
             // removed and no lossy clear reset the incarnation meanwhile.
@@ -2541,14 +3489,14 @@ impl SignalStoreCache {
                 let addr = state.key_for(key);
                 state.cache.insert(addr, record.clone());
                 state.evict_if_needed(self.max_entries);
-                return Ok(record);
+                return Ok(ClaimWait::Done(record));
             }
         }
 
         // Repeatedly raced. Read under the lock, which cannot be raced at all.
-        let mut state = self.sender_keys.lock().await;
-        if let Some(cached) = state.cache.get(key) {
-            return Ok(cached.clone());
+        let mut state = self.lock_sender_keys().await;
+        if let Some(answer) = cached_sender_key(&mut state, key, scope) {
+            return Ok(answer);
         }
         let record = match backend.get_sender_key(key).await? {
             Some(bytes) => Some(Arc::new(SenderKeyRecord::deserialize_for_store(
@@ -2560,13 +3508,70 @@ impl SignalStoreCache {
         let addr = state.key_for(key);
         state.cache.insert(addr, record.clone());
         state.evict_if_needed(self.max_entries);
-        Ok(record)
+        Ok(ClaimWait::Done(record))
     }
 
+    /// Store a sender-key record. A chain a live receive holds is written once
+    /// that receive has settled.
     pub async fn put_sender_key(&self, name: &SenderKeyName, record: SenderKeyRecord) {
-        let mut state = self.sender_keys.lock().await;
-        state.put(name.cache_key(), record);
-        state.evict_if_needed(self.max_entries);
+        self.put_sender_key_in(name, record, None).await;
+    }
+
+    /// [`Self::put_sender_key`] under a live receive's `scope` (a decrypt's
+    /// next iteration, a distribution its plaintext carried): the chain becomes
+    /// that receive's claim ([`LiveReceiveHold`]), what it held kept as the
+    /// prior. Callers hold the chain's lock ([`Self::sender_key_lock`]) unless
+    /// the receive already holds the chain ([`Self::sender_key_held_by`]), so
+    /// a claim is only ever made under the chain's lock.
+    #[doc(hidden)]
+    pub async fn put_sender_key_in(
+        &self,
+        name: &SenderKeyName,
+        record: SenderKeyRecord,
+        scope: Option<&ReceiveScope>,
+    ) {
+        loop {
+            let mut state = self.lock_sender_keys().await;
+            if let Some(receive) = state.claim_conflict(name.cache_key(), scope) {
+                drop(state);
+                receive.wait_settled(name.cache_key()).await;
+                continue;
+            }
+            state.put_in(name.cache_key(), record, scope);
+            state.evict_if_needed(self.max_entries);
+            return;
+        }
+    }
+
+    /// Whether the receive of `scope` holds the `name` chain. Its own reads and
+    /// stores of the chain need no chain lock then: no other operation reaches
+    /// the chain before the receive settles, and taking the lock could wait on
+    /// an operation that waits for the receive.
+    #[doc(hidden)]
+    pub async fn sender_key_held_by(&self, name: &SenderKeyName, scope: &ReceiveScope) -> bool {
+        let mut state = self.lock_sender_keys().await;
+        state
+            .claim_conflict(name.cache_key(), Some(scope))
+            .is_none()
+            && state.claims.contains_key(name.cache_key())
+    }
+
+    /// The sender-key store's lock once no live receive holds `key`. With the
+    /// chain's lock held, none can claim it until that lock is released.
+    async fn lock_unheld_sender_key(
+        &self,
+        key: &str,
+    ) -> async_lock::MutexGuard<'_, SenderKeyStoreState> {
+        loop {
+            let mut state = self.lock_sender_keys().await;
+            match state.claim_conflict(key, None) {
+                None => return state,
+                Some(receive) => {
+                    drop(state);
+                    receive.wait_settled(key).await;
+                }
+            }
+        }
     }
 
     /// Retain a newly created sender-key distribution until the encryption
@@ -2576,7 +3581,7 @@ impl SignalStoreCache {
         name: &SenderKeyName,
         distribution: Arc<[u8]>,
     ) {
-        let mut state = self.sender_keys.lock().await;
+        let mut state = self.lock_sender_keys().await;
         let key = state.key_for(name.cache_key());
         state.pending_distributions.insert(key, distribution);
         self.has_pending_sender_key_distributions
@@ -2592,8 +3597,7 @@ impl SignalStoreCache {
         {
             return None;
         }
-        self.sender_keys
-            .lock()
+        self.lock_sender_keys()
             .await
             .pending_distributions
             .get(name.cache_key())
@@ -2608,7 +3612,7 @@ impl SignalStoreCache {
         name: &SenderKeyName,
         expected: &[u8],
     ) {
-        let mut state = self.sender_keys.lock().await;
+        let mut state = self.lock_sender_keys().await;
         if state
             .pending_distributions
             .get(name.cache_key())
@@ -2654,10 +3658,11 @@ impl SignalStoreCache {
     }
 
     /// Prevent an in-flight mutation from storing the retired chain again.
+    /// A chain a live receive holds is deleted once that receive has settled.
     pub async fn delete_sender_key(&self, cache_key: &str) {
         let lock = self.shared_named_lock(cache_key).await;
         let _guard = lock.lock().await;
-        let mut state = self.sender_keys.lock().await;
+        let mut state = self.lock_unheld_sender_key(cache_key).await;
         state.delete(cache_key);
         if state.pending_distributions.is_empty() {
             self.has_pending_sender_key_distributions
@@ -2668,6 +3673,7 @@ impl SignalStoreCache {
     /// Delete one sender-key chain from the cache and backend while holding its
     /// chain lock. Only this record is persisted, avoiding a global cache flush
     /// while preventing an in-flight mutation from resurrecting the old chain.
+    /// A chain a live receive holds is deleted once that receive has settled.
     pub async fn delete_sender_key_durable(
         &self,
         name: &SenderKeyName,
@@ -2675,10 +3681,13 @@ impl SignalStoreCache {
     ) -> Result<()> {
         let lock = self.sender_key_lock(name).await;
         let _guard = lock.lock().await;
-        let _flush_guard = self.flush_lock.lock().await;
         let cache_key = name.cache_key();
+        // Waited for before the flush gate, which the receive's own progress
+        // never needs but every flush does.
+        drop(self.lock_unheld_sender_key(cache_key).await);
+        let _flush_guard = self.flush_lock.lock().await;
         {
-            let mut state = self.sender_keys.lock().await;
+            let mut state = self.lock_sender_keys().await;
             state.delete(cache_key);
             if state.pending_distributions.is_empty() {
                 self.has_pending_sender_key_distributions
@@ -2690,7 +3699,7 @@ impl SignalStoreCache {
         // must not queue behind backend latency on the global cache mutex.
         backend.delete_sender_key(cache_key).await?;
 
-        let mut state = self.sender_keys.lock().await;
+        let mut state = self.lock_sender_keys().await;
         if matches!(state.cache.get(cache_key), Some(None)) {
             state.dirty.remove(cache_key);
             state.wire_gate_pending.remove(cache_key);
@@ -2706,7 +3715,8 @@ impl SignalStoreCache {
     }
 
     /// Retain a durable empty row so a deleted companion chain cannot borrow
-    /// stale counters from an older bare-address row after restart.
+    /// stale counters from an older bare-address row after restart. A chain a
+    /// live receive holds is cleared once that receive has settled.
     pub async fn clear_sender_key_durable(
         &self,
         name: &SenderKeyName,
@@ -2714,10 +3724,11 @@ impl SignalStoreCache {
     ) -> Result<()> {
         let lock = self.sender_key_lock(name).await;
         let _guard = lock.lock().await;
-        let _flush_guard = self.flush_lock.lock().await;
         let key = name.cache_key();
+        drop(self.lock_unheld_sender_key(key).await);
+        let _flush_guard = self.flush_lock.lock().await;
         let (bytes, version) = {
-            let mut state = self.sender_keys.lock().await;
+            let mut state = self.lock_sender_keys().await;
             let mut record = SenderKeyRecord::new_empty();
             record.disable_legacy_receiver_recovery();
             state.delete(key);
@@ -2737,7 +3748,7 @@ impl SignalStoreCache {
             )
         };
         backend.put_sender_key(key, &bytes).await?;
-        let mut state = self.sender_keys.lock().await;
+        let mut state = self.lock_sender_keys().await;
         if matches!(state.cache.get(key), Some(Some(record)) if same_flush_version(record, &version))
         {
             state.dirty.remove(key);
@@ -2782,11 +3793,7 @@ impl SignalStoreCache {
             let mut batch = Vec::with_capacity(state.dirty.len());
             let mut versions = Vec::with_capacity(state.dirty.len());
             for address in &state.dirty {
-                if let Some(record) = state
-                    .cache
-                    .get(address.as_ref())
-                    .and_then(SessionEntry::flushable_record)
-                {
+                if let Some(record) = state.flushable_record(address) {
                     let mut bytes = Vec::new();
                     record.serialize_into_for_store(&mut bytes, &state.incarnation);
                     batch.push((address.clone(), bytes::Bytes::from(bytes)));
@@ -2814,9 +3821,7 @@ impl SignalStoreCache {
             let mut state = self.lock_sessions().await;
             for (address, version) in &versions {
                 if state
-                    .cache
-                    .get(address.as_ref())
-                    .and_then(SessionEntry::flushable_record)
+                    .flushable_record(address)
                     .is_some_and(|record| same_flush_version(record, version))
                 {
                     state.dirty.remove(address);
@@ -2826,6 +3831,11 @@ impl SignalStoreCache {
                     {
                         *wire_snapshot = None;
                     }
+                    // A held address's prior is stored now: an abandon leaves
+                    // nothing to write.
+                    if let Some(claim) = state.claims.get_mut(address.as_ref()) {
+                        claim.prior_unstored = false;
+                    }
                 }
             }
             state.evict_if_needed(self.max_entries);
@@ -2834,12 +3844,21 @@ impl SignalStoreCache {
             backend.delete_sessions_batch(&deleted).await?;
             let mut state = self.lock_sessions().await;
             for address in &deleted {
-                if matches!(
-                    state.cache.get(address.as_ref()),
-                    Some(SessionEntry::Absent)
-                ) {
+                let tombstone = match state.cache.get(address.as_ref()) {
+                    Some(SessionEntry::Absent) => true,
+                    // A held address whose prior was this tombstone.
+                    Some(SessionEntry::Unjournaled(_) | SessionEntry::CheckedOut { .. }) => state
+                        .claims
+                        .get(address.as_ref())
+                        .is_some_and(|claim| claim.prior.is_none() && claim.prior_unstored),
+                    Some(SessionEntry::Present(_)) | None => false,
+                };
+                if tombstone {
                     state.deleted.remove(address);
                     state.reservation_pending.remove(address);
+                    if let Some(claim) = state.claims.get_mut(address.as_ref()) {
+                        claim.prior_unstored = false;
+                    }
                 }
             }
             state.evict_if_needed(self.max_entries);
@@ -2948,12 +3967,18 @@ impl SignalStoreCache {
 
     async fn flush_sender_keys(&self, backend: &dyn SignalStore) -> Result<()> {
         let (batch, versions, deleted) = {
-            let state = self.sender_keys.lock().await;
+            let state = self.lock_sender_keys().await;
             let mut batch = Vec::with_capacity(state.dirty.len());
             let mut versions = Vec::with_capacity(state.dirty.len());
             let mut deleted = Vec::new();
             for address in &state.dirty {
-                match state.cache.get(address.as_ref()) {
+                // A held chain writes what it held before its receive, if that
+                // isn't stored yet, and nothing of the receive's.
+                let value = match state.claims.get(address.as_ref()) {
+                    Some(claim) => claim.flushable(),
+                    None => state.cache.get(address.as_ref()).map(Option::as_ref),
+                };
+                match value {
                     Some(Some(record)) => {
                         let bytes =
                             record
@@ -2972,9 +3997,18 @@ impl SignalStoreCache {
         };
         if !deleted.is_empty() {
             backend.delete_sender_keys_batch(&deleted).await?;
-            let mut state = self.sender_keys.lock().await;
+            let mut state = self.lock_sender_keys().await;
             for address in deleted {
-                if matches!(state.cache.get(address.as_ref()), Some(None)) {
+                if let Some(claim) = state.claims.get_mut(address.as_ref()) {
+                    // The held chain's prior was this deletion: stored now.
+                    if let SenderKeyPrior::Cached {
+                        value: None,
+                        unstored,
+                    } = &mut claim.prior
+                    {
+                        *unstored = false;
+                    }
+                } else if matches!(state.cache.get(address.as_ref()), Some(None)) {
                     state.dirty.remove(&address);
                     state.wire_gate_pending.remove(&address);
                 }
@@ -2983,9 +4017,19 @@ impl SignalStoreCache {
         }
         if !batch.is_empty() {
             backend.put_sender_keys_batch(&batch).await?;
-            let mut state = self.sender_keys.lock().await;
+            let mut state = self.lock_sender_keys().await;
             for (address, version) in versions {
-                if matches!(state.cache.get(address.as_ref()), Some(Some(record)) if same_flush_version(record, &version))
+                if let Some(claim) = state.claims.get_mut(address.as_ref()) {
+                    // The held chain's prior was this record: stored now.
+                    if let SenderKeyPrior::Cached {
+                        value: Some(record),
+                        unstored,
+                    } = &mut claim.prior
+                        && same_flush_version(record, &version)
+                    {
+                        *unstored = false;
+                    }
+                } else if matches!(state.cache.get(address.as_ref()), Some(Some(record)) if same_flush_version(record, &version))
                 {
                     state.dirty.remove(&address);
                     state.wire_gate_pending.remove(&address);
@@ -3075,18 +4119,38 @@ impl SignalStoreCache {
         let (session_count, session_keys_len, session_recs): (u64, usize, Vec<_>) = {
             let s = self.lock_sessions().await;
             let mut keys_len = 0usize;
-            let recs = s
+            let mut recs: Vec<_> = s
                 .cache
                 .iter()
                 .filter_map(|(k, v)| {
                     keys_len += k.len();
-                    v.flushable_record().cloned()
+                    match v {
+                        SessionEntry::Present(record) | SessionEntry::Unjournaled(record) => {
+                            Some(Arc::clone(record))
+                        }
+                        // A held slot's snapshot is its claim's prior, counted below.
+                        SessionEntry::CheckedOut { wire_snapshot, .. }
+                            if !s.claims.contains_key(k.as_ref()) =>
+                        {
+                            wire_snapshot.clone()
+                        }
+                        SessionEntry::CheckedOut { .. } | SessionEntry::Absent => None,
+                    }
                 })
                 .collect();
+            recs.extend(s.claims.values().filter_map(|claim| claim.prior.clone()));
             keys_len += s.cache.overhead_bytes()
                 + crate::stats::hash_table_bytes(s.dirty.capacity(), size_of::<Arc<str>>())
                 + crate::stats::hash_table_bytes(s.deleted.capacity(), size_of::<Arc<str>>())
-                + s.reservation_pending.table_bytes();
+                + s.reservation_pending.table_bytes()
+                + crate::stats::hash_table_bytes(
+                    s.claims.capacity(),
+                    size_of::<(Arc<str>, SessionClaim)>(),
+                )
+                + s.claims
+                    .values()
+                    .map(|claim| claim.consumed_prekeys.capacity() * size_of::<u32>())
+                    .sum::<usize>();
             (s.cache.len() as u64, keys_len, recs)
         };
         let session_bytes: usize = session_keys_len
@@ -3111,9 +4175,9 @@ impl SignalStoreCache {
         };
 
         let (sk_count, sk_keys_len, sk_pending_bytes, sk_recs): (u64, usize, usize, Vec<_>) = {
-            let sk = self.sender_keys.lock().await;
+            let sk = self.lock_sender_keys().await;
             let mut keys_len = 0usize;
-            let recs = sk
+            let mut recs: Vec<_> = sk
                 .cache
                 .iter()
                 .filter_map(|(k, v)| {
@@ -3121,6 +4185,13 @@ impl SignalStoreCache {
                     v.clone()
                 })
                 .collect();
+            recs.extend(sk.claims.values().filter_map(|claim| match &claim.prior {
+                SenderKeyPrior::Cached {
+                    value: Some(record),
+                    ..
+                } => Some(Arc::clone(record)),
+                _ => None,
+            }));
             let pending_bytes = sk
                 .pending_distributions
                 .values()
@@ -3140,6 +4211,10 @@ impl SignalStoreCache {
                 + crate::stats::hash_table_bytes(
                     sk.pending_distributions.capacity(),
                     size_of::<(Arc<str>, Arc<[u8]>)>(),
+                )
+                + crate::stats::hash_table_bytes(
+                    sk.claims.capacity(),
+                    size_of::<(Arc<str>, SenderKeyClaim)>(),
                 );
             (
                 (sk.cache.len() + pending_only_count) as u64,
@@ -3190,6 +4265,7 @@ impl SignalStoreCache {
             && sessions.deleted.is_empty()
             && sessions.reservation_pending.is_empty()
         {
+            // Keeps what a live receive holds, as it keeps checkouts.
             sessions.clear_clean_entries();
             if sessions.cache.is_empty() {
                 sessions.removed_prekeys.clear();
@@ -3203,7 +4279,8 @@ impl SignalStoreCache {
         }
         drop(identities);
 
-        let mut sender_keys = self.sender_keys.lock().await;
+        // A chain a live receive holds stays in `dirty`, so it survives this.
+        let mut sender_keys = self.lock_sender_keys().await;
         if sender_keys.dirty.is_empty()
             && sender_keys.wire_gate_pending.is_empty()
             && sender_keys.pending_distributions.is_empty()
@@ -3214,6 +4291,9 @@ impl SignalStoreCache {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mc_tests;
 
 #[cfg(test)]
 mod sender_key_lock_tests {

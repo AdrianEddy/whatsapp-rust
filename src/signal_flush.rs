@@ -10,7 +10,11 @@
 //! - The receive path coalesces: a lost receive-side advance re-derives
 //!   forward (the Double Ratchet receiving chain derives `CK_n → CK_n+1`), and
 //!   a consumed one-time prekey stays buffered until its session is durable, so
-//!   a crash inside the window is recoverable. The SEND path coalesces too
+//!   a crash inside the window is recoverable. The window it tolerates is the
+//!   lost advance of a journaled message, never an advance ahead of its
+//!   plaintext: a live receive holds its advances out of every flush until the
+//!   plaintexts are journaled (`message::live_receive`), so a flush here writes
+//!   what their addresses held before. The SEND path coalesces too
 //!   whenever its advance is covered by a durable counter lease (see
 //!   `SessionRecord::reserve_sender_chain_counters`,
 //!   `SenderKeyRecord::reserve_iterations`, and

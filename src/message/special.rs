@@ -375,7 +375,7 @@ impl Client {
         Ok(())
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.skdm", level = "debug", skip_all, fields(group = %group_jid.observe(), sender = %sender_jid.observe())))]
+    #[cfg(any(test, feature = "bench-harness"))]
     pub(crate) async fn handle_sender_key_distribution_message(
         self: &Arc<Self>,
         group_jid: &Jid,
@@ -383,9 +383,31 @@ impl Client {
         message_id: &str,
         axolotl_bytes: &[u8],
     ) -> Result<(), crate::features::SignalError> {
+        self.handle_sender_key_distribution_message_in(
+            group_jid,
+            sender_jid,
+            message_id,
+            axolotl_bytes,
+            None,
+        )
+        .await
+    }
+
+    /// Process the sender-key distribution a plaintext carried. Under a live
+    /// receive's scope (`receive`, the plaintext's), the chain is stored held
+    /// by that receive until its plaintexts are journaled.
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.skdm", level = "debug", skip_all, fields(group = %group_jid.observe(), sender = %sender_jid.observe())))]
+    pub(crate) async fn handle_sender_key_distribution_message_in(
+        self: &Arc<Self>,
+        group_jid: &Jid,
+        sender_jid: &Jid,
+        message_id: &str,
+        axolotl_bytes: &[u8],
+        receive: Option<&wacore::store::signal_cache::ReceiveScope>,
+    ) -> Result<(), crate::features::SignalError> {
         if let Err(e) = self
             .signal()
-            .process_sender_key_distribution_cached(group_jid, sender_jid, axolotl_bytes)
+            .process_sender_key_distribution_cached(group_jid, sender_jid, axolotl_bytes, receive)
             .await
         {
             // A malformed payload is what the sender put in the field, not a

@@ -264,7 +264,8 @@ impl Client {
     /// ([`Self::owe_undecryptable_report`]), as a decrypted message's row is
     /// written before its hook runs: while the stanza holds its processing
     /// permit, so the offline drain's Signal flush, which takes every permit,
-    /// can't make the advance durable before the row. `Ok` settles it; after
+    /// can't make the advance durable before the row, and a live receive
+    /// holds its advance until the row is (`journal`). `Ok` settles it; after
     /// a refusal it stays owed, and the redelivery makes it before decrypting
     /// (`persist_live_retained_before_decrypt`), after a restart too. Nothing
     /// is owed for a `status@broadcast` stanza: it was acked when it arrived,
@@ -272,24 +273,38 @@ impl Client {
     ///
     /// Returns what [`Self::dispatch_undecryptable_event`] returned; the
     /// caller answers the stanza only after `Ok`.
+    ///
+    /// `journal` is the plaintext's share of the live receive that decrypted
+    /// it (`live_receive`): what it owes is its journal, so its advance may be
+    /// flushed once the owed report is durable, or the hook committed the
+    /// report.
     pub(super) async fn report_unusable_plaintext(
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
         recovery: UndecryptableRecovery,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        journal: Option<&live_receive::JournalObligation>,
     ) -> Result<bool, HookRefused> {
         let mut owed =
             self.inbound_durability_hook.get().is_some() && !info.source.chat.is_status_broadcast();
-        if owed
-            && let Err(error) = self
+        if owed {
+            match self
                 .owe_undecryptable_report(info, raw_pending::OwedReport { decrypt_fail_mode })
                 .await
-        {
-            log::error!(
-                "[msg:{}] Failed to owe the undecryptable report in the pending journal; if the hook refuses it, its redelivery cannot report it: {error:?}",
-                info.id
-            );
-            owed = false;
+            {
+                Ok(()) => {
+                    if let Some(journal) = journal {
+                        journal.discharge();
+                    }
+                }
+                Err(error) => {
+                    log::error!(
+                        "[msg:{}] Failed to owe the undecryptable report in the pending journal; if the hook refuses it, its redelivery cannot report it: {error:?}",
+                        info.id
+                    );
+                    owed = false;
+                }
+            }
         }
         let report = self
             .dispatch_undecryptable_event(
@@ -301,6 +316,11 @@ impl Client {
                 ),
             )
             .await;
+        if report.is_ok()
+            && let Some(journal) = journal
+        {
+            journal.discharge();
+        }
         if owed
             && report.is_ok()
             && let Err(error) = self.settle_owed_undecryptable_report(info).await
@@ -450,13 +470,19 @@ impl Client {
     ///
     /// Returns what [`Self::dispatch_undecryptable_event`] returned.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.plaintext_failure", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), msg_id = %info.id)))]
-    pub(crate) async fn handle_plaintext_failure(
+    pub(super) async fn handle_plaintext_failure(
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        journal: Option<&live_receive::JournalObligation>,
     ) -> Result<bool, HookRefused> {
         let report = self
-            .report_unusable_plaintext(info, UndecryptableRecovery::NoRequest, decrypt_fail_mode)
+            .report_unusable_plaintext(
+                info,
+                UndecryptableRecovery::NoRequest,
+                decrypt_fail_mode,
+                journal,
+            )
             .await;
         if report.is_ok() && !info.source.chat.is_status_broadcast() {
             self.spawn_nack(info, NackReason::InvalidProtobuf, None);
@@ -491,6 +517,7 @@ impl Client {
             arrival,
             UndecryptableRecovery::NoRequest,
             entry.decrypt_fail_mode,
+            None,
         )
         .await
         .is_ok()

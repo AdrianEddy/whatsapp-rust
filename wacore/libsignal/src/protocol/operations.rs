@@ -25,7 +25,7 @@ pub struct DecryptionResult {
 // Keep this storage transition out of their otherwise specialized state machines.
 #[inline(never)]
 async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore + ?Sized>(
-    mut checkout: SessionCheckout<'_, S>,
+    checkout: SessionCheckout<'_, S>,
     candidate: SessionRecord,
     address: &ProtocolAddress,
     identities: &mut I,
@@ -44,9 +44,11 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
         ));
     }
     let change = save_identity(identities, address, &remote).await?;
-    // The original session remains recoverable until the identity step succeeds.
-    *checkout.record_mut() = candidate;
-    checkout.commit_received(consumed_prekey).await?;
+    // The original session remains recoverable until the identity step
+    // succeeds; the store gets it with the candidate that replaces it.
+    checkout
+        .commit_received_replacing(candidate, consumed_prekey)
+        .await?;
     Ok(change)
 }
 pub async fn process_prekey_bundle<

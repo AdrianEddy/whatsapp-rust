@@ -1,7 +1,7 @@
 //! Core incoming-message pipeline: classify, decrypt and process.
 
 use super::*;
-use crate::client::PermitSuspension;
+use crate::client::{MessagePermit, PermitSuspension};
 use crate::types::durability_hook::{
     UndecryptableCause, UndecryptableFailure, UndecryptableRecovery,
 };
@@ -154,6 +154,9 @@ pub(super) struct PlaintextSlot<'a> {
     pub annotations: EncNodeAnnotations<'a>,
     pub producer: raw_pending::StanzaOrigin,
     pub receipt: Option<Arc<live_retention::ReceiptScope>>,
+    /// The plaintext's share of the live receive that decrypted it
+    /// (`live_receive`): discharged once it is journaled or needs no journal.
+    pub journal: Option<Arc<live_receive::JournalObligation>>,
 }
 
 #[inline(never)]
@@ -172,6 +175,7 @@ fn defer_plaintext(
     padding_version: u8,
     enc_index: usize,
     annotations: EncNodeAnnotations<'_>,
+    receive: Option<&live_receive::LiveReceivePhase>,
 ) {
     deferred.push(DeferredPlaintext {
         enc_type,
@@ -180,7 +184,41 @@ fn defer_plaintext(
         enc_index,
         state: annotations.state.map(str::to_owned),
         session_type: annotations.session_type.map(str::to_owned),
+        journal: receive.map(live_receive::LiveReceivePhase::expect_journal),
     });
+}
+
+/// A decrypt's live receive phase, unless the offline drain's batch rule
+/// covers the decrypt under `permit` ([`Client::drain_covers`]): with the
+/// inbound journal on, every other decrypt holds its advances until its
+/// plaintexts are journaled (`live_receive`).
+fn uncovered_receive_phase(
+    client: &Client,
+    permit: Option<&MessagePermit>,
+    lane_generation: u64,
+) -> Option<live_receive::LiveReceivePhase> {
+    (client.inbound_journal_enabled() && !client.drain_covers(permit, lane_generation))
+        .then(|| live_receive::LiveReceivePhase::begin(&client.signal_cache, &client.runtime))
+}
+
+/// Before each decrypt of a session batch: the batch's phase begins at its
+/// first decrypt that the drain doesn't cover, and the adapter's stores carry
+/// the phase's scope from then on. Decided per decrypt, from the permit held
+/// then, because a batch can lose its drain cover midway: the identity
+/// recovery suspends the permit, and the drain can end before it comes back.
+fn hold_uncovered_session_decrypt(
+    client: &Client,
+    receive: &mut Option<live_receive::LiveReceivePhase>,
+    adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
+    permit: Option<&MessagePermit>,
+    lane_generation: u64,
+) {
+    if receive.is_none()
+        && let Some(phase) = uncovered_receive_phase(client, permit, lane_generation)
+    {
+        adapter.set_receive(Some(phase.scope()));
+        *receive = Some(phase);
+    }
 }
 
 #[derive(Default)]
@@ -1093,6 +1131,12 @@ impl Client {
         }
         self.preseed_sender_retry_count(&info, max_sender_retry_count)
             .await;
+        #[cfg(test)]
+        self.inbound_commit_batch
+            .live_retention
+            .admitted_pause
+            .point()
+            .await;
 
         log::debug!(
             "Starting PASS 1: Processing {} session establishment messages (pkmsg/msg)",
@@ -1203,6 +1247,8 @@ impl Client {
                         decrypt_fail_mode,
                         ack_recipient.as_ref(),
                         stanza_origin,
+                        processing_permit.as_ref(),
+                        lane_generation,
                     )
                     .await
                 {
@@ -1361,8 +1407,10 @@ impl Client {
 
         // Live: coalesce the receive-side flush. A lost advance re-derives
         // forward, so unlike the send path this tolerates the window (see
-        // `signal_flush.rs`). During the offline drain the commit batcher owns
-        // the flush instead, so only the batch size/byte triggers run here.
+        // `signal_flush.rs`); what it writes of this stanza's advances is only
+        // what its plaintexts' journal let go (`live_receive`). During the
+        // offline drain the commit batcher owns the flush instead, so only the
+        // batch size/byte triggers run here.
         if self.inbound_commit_batch.is_active() {
             if self.inbound_commits_over_capacity() {
                 // The stanza's entries are all enqueued, so its permit can
@@ -1442,10 +1490,14 @@ impl Client {
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
         ack_recipient: Option<&Jid>,
         scope: (raw_pending::StanzaOrigin, IncomingAccountFence),
-        permit_slot: &mut Option<async_lock::SemaphoreGuardArc>,
+        permit_slot: &mut Option<MessagePermit>,
         lane_generation: u64,
     ) -> SessionBatchOutcome {
         let stanza_origin = scope.0;
+        // Begun at the batch's first decrypt the drain doesn't cover; held
+        // until the plaintexts are journaled, and dropped with this frame, it
+        // abandons what isn't.
+        let mut receive = None;
         // Decrypt and projection are sequential phases. Keeping their state in
         // separate futures lets idle lanes reuse the frame without a per-batch box.
         let (mut outcome, deferred, _timer) = {
@@ -1455,12 +1507,15 @@ impl Client {
                 sender_encryption_jid,
                 decrypt_fail_mode,
                 ack_recipient,
-                scope,
+                (scope, &mut receive),
                 permit_slot,
                 lane_generation,
             ));
             std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
         };
+        if let Some(receive) = &receive {
+            receive.seal();
+        }
 
         if outcome.interrupted {
             return outcome;
@@ -1477,6 +1532,7 @@ impl Client {
             enc_index,
             state,
             session_type,
+            journal,
         } in deferred
         {
             match self
@@ -1492,6 +1548,7 @@ impl Client {
                         },
                         producer: stanza_origin,
                         receipt: prefix_receipt.clone(),
+                        journal: journal.clone(),
                     },
                     info,
                 )
@@ -1529,11 +1586,14 @@ impl Client {
                                 info,
                                 UndecryptableRecovery::Redelivery,
                                 decrypt_fail_mode,
+                                journal.as_deref(),
                             )
                             .await;
                         outcome.report_undecryptable(report);
                     } else {
-                        let report = self.handle_plaintext_failure(info, decrypt_fail_mode).await;
+                        let report = self
+                            .handle_plaintext_failure(info, decrypt_fail_mode, journal.as_deref())
+                            .await;
                         outcome.report_undecryptable(report);
                     }
                 }
@@ -1551,15 +1611,18 @@ impl Client {
         sender_encryption_jid: &Jid,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
         ack_recipient: Option<&Jid>,
-        scope: (raw_pending::StanzaOrigin, IncomingAccountFence),
-        permit_slot: &mut Option<async_lock::SemaphoreGuardArc>,
+        scope: (
+            (raw_pending::StanzaOrigin, IncomingAccountFence),
+            &mut Option<live_receive::LiveReceivePhase>,
+        ),
+        permit_slot: &mut Option<MessagePermit>,
         lane_generation: u64,
     ) -> (
         SessionBatchOutcome,
         Vec<DeferredPlaintext>,
         Option<wacore::telemetry::Timer>,
     ) {
-        let (stanza_origin, mut account_fence) = scope;
+        let ((stanza_origin, mut account_fence), receive) = scope;
         if payloads.is_empty() {
             return (SessionBatchOutcome::default(), Vec::new(), None);
         }
@@ -1581,6 +1644,8 @@ impl Client {
         // Started after the lock so the histogram excludes lock/queue wait.
         let timer = wacore::telemetry::timer(wacore::telemetry::DECRYPT_DURATION);
 
+        // Under the batch's phase, once it begins, the decrypts return their
+        // advances held until the plaintexts are journaled.
         let mut adapter = self.signal_adapter();
         let mut rng = LazyStdRng::default();
         let mut outcome = SessionBatchOutcome::default();
@@ -1689,6 +1754,13 @@ impl Client {
                 }
             };
 
+            hold_uncovered_session_decrypt(
+                &self,
+                receive,
+                &mut adapter,
+                permit_slot.as_ref(),
+                lane_generation,
+            );
             let decrypt_res = {
                 let decrypt_res = decrypt_session_message(
                     &mut parsed_message,
@@ -1725,7 +1797,9 @@ impl Client {
                         .pause_after_stage()
                         .await;
                     // The checkout commit already coupled consumed-prekey deletion
-                    // intent to this session. Cancellation after staging cannot lose it.
+                    // intent to this session (a live receive's to its journal:
+                    // abandoned, the prekey stays for the redelivery).
+                    // Cancellation after staging cannot lose it.
                     if decrypted.identity_change.is_changed() && !local_identity_reacted {
                         local_identity_reacted = true;
                         self.react_to_local_identity_change(
@@ -1746,6 +1820,7 @@ impl Client {
                             state: state.as_deref(),
                             session_type: session_type.as_deref(),
                         },
+                        receive.as_ref(),
                     );
                 }
                 Err(e) => {
@@ -1955,6 +2030,15 @@ impl Client {
                             address.observe()
                         );
 
+                        // The drain may have ended while the permit was
+                        // suspended: the retry is held unless it still covers.
+                        hold_uncovered_session_decrypt(
+                            &self,
+                            receive,
+                            &mut adapter,
+                            permit_slot.as_ref(),
+                            lane_generation,
+                        );
                         let retry_decrypt_res = decrypt_session_message(
                             &mut parsed_message,
                             &signal_address,
@@ -2003,6 +2087,7 @@ impl Client {
                                         state: state.as_deref(),
                                         session_type: session_type.as_deref(),
                                     },
+                                    receive.as_ref(),
                                 );
                             }
                             Err(retry_err) => {
@@ -2043,7 +2128,11 @@ impl Client {
                                                 &session_mutex,
                                                 &mut session_guard,
                                                 &mut account_fence,
-                                                &mut deferred,
+                                                (
+                                                    &mut deferred,
+                                                    &mut *receive,
+                                                    (permit_slot.as_ref(), lane_generation),
+                                                ),
                                                 stanza_origin,
                                             ));
                                         std::future::poll_fn(|cx| {
@@ -2057,6 +2146,15 @@ impl Client {
                                         }
                                         MigrationDecryptResult::Duplicate => {
                                             outcome.duplicate = true;
+                                        }
+                                        MigrationDecryptResult::Deferred => {
+                                            self.defer_session_rest(
+                                                &mut outcome,
+                                                info,
+                                                (enc_index, enc_type),
+                                                payloads_iter,
+                                            );
+                                            return (outcome, deferred, Some(timer));
                                         }
                                         MigrationDecryptResult::NotDecrypted(
                                             terminal,
@@ -2169,7 +2267,11 @@ impl Client {
                                 &session_mutex,
                                 &mut session_guard,
                                 &mut account_fence,
-                                &mut deferred,
+                                (
+                                    &mut deferred,
+                                    &mut *receive,
+                                    (permit_slot.as_ref(), lane_generation),
+                                ),
                                 stanza_origin,
                             ));
                             std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
@@ -2182,6 +2284,15 @@ impl Client {
                             MigrationDecryptResult::Duplicate => {
                                 outcome.duplicate = true;
                                 continue;
+                            }
+                            MigrationDecryptResult::Deferred => {
+                                self.defer_session_rest(
+                                    &mut outcome,
+                                    info,
+                                    (enc_index, enc_type),
+                                    payloads_iter,
+                                );
+                                return (outcome, deferred, Some(timer));
                             }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
                         };
@@ -2231,7 +2342,11 @@ impl Client {
                                 &session_mutex,
                                 &mut session_guard,
                                 &mut account_fence,
-                                &mut deferred,
+                                (
+                                    &mut deferred,
+                                    &mut *receive,
+                                    (permit_slot.as_ref(), lane_generation),
+                                ),
                                 stanza_origin,
                             ));
                             std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
@@ -2244,6 +2359,15 @@ impl Client {
                             MigrationDecryptResult::Duplicate => {
                                 outcome.duplicate = true;
                                 continue;
+                            }
+                            MigrationDecryptResult::Deferred => {
+                                self.defer_session_rest(
+                                    &mut outcome,
+                                    info,
+                                    (enc_index, enc_type),
+                                    payloads_iter,
+                                );
+                                return (outcome, deferred, Some(timer));
                             }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
                         };
@@ -2311,7 +2435,11 @@ impl Client {
                                 &session_mutex,
                                 &mut session_guard,
                                 &mut account_fence,
-                                &mut deferred,
+                                (
+                                    &mut deferred,
+                                    &mut *receive,
+                                    (permit_slot.as_ref(), lane_generation),
+                                ),
                                 stanza_origin,
                             ));
                             std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
@@ -2324,6 +2452,15 @@ impl Client {
                             MigrationDecryptResult::Duplicate => {
                                 outcome.duplicate = true;
                                 continue;
+                            }
+                            MigrationDecryptResult::Deferred => {
+                                self.defer_session_rest(
+                                    &mut outcome,
+                                    info,
+                                    (enc_index, enc_type),
+                                    payloads_iter,
+                                );
+                                return (outcome, deferred, Some(timer));
                             }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
                         };
@@ -2419,9 +2556,11 @@ impl Client {
         // Release the per-sender session lock before handling plaintext:
         // handle_decrypted_plaintext never touches this session's ratchet (only the
         // decrypt above does), so a concurrent same-sender stanza can decrypt while
-        // this one dispatches. Safe because the buffer drains before we return (SKDM
-        // still precedes PASS 2's group decrypt) and per-chat order is owned by the
-        // serial chat-lane worker, not this guard. Matches whatsmeow.
+        // this one dispatches, once a live receive's journal rows are durable (the
+        // session stays held until then, `live_receive`). Safe because the buffer
+        // drains before we return (SKDM still precedes PASS 2's group decrypt) and
+        // per-chat order is owned by the serial chat-lane worker, not this guard.
+        // Matches whatsmeow.
         drop(session_guard);
         drop(account_fence);
 
@@ -2430,6 +2569,7 @@ impl Client {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.group_decrypt", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %ObservedId::new(info.id.as_str())), err(Debug)))]
+    #[allow(clippy::too_many_arguments)]
     async fn process_group_enc_batch(
         self: Arc<Self>,
         payloads: &[EncPayload],
@@ -2438,6 +2578,8 @@ impl Client {
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
         ack_recipient: Option<&Jid>,
         stanza_origin: raw_pending::StanzaOrigin,
+        permit: Option<&MessagePermit>,
+        lane_generation: u64,
     ) -> Result<(), DecryptionError> {
         if payloads.is_empty() {
             return Ok(());
@@ -2468,11 +2610,18 @@ impl Client {
                 info.source.sender.observe()
             );
 
-            let decrypt_result = {
+            let (receive, decrypt_result) = {
                 let _chain_guard = chain_lock.lock().await;
+                // Each `<enc>` is a phase of its own, decided at its decrypt
+                // from the stanza's permit: unless the drain covers it, its
+                // advance is held until its plaintext is journaled, and
+                // abandoned when this iteration ends without that
+                // (`live_receive`).
+                let receive = uncovered_receive_phase(&self, permit, lane_generation);
+                adapter.set_receive(receive.as_ref().map(live_receive::LiveReceivePhase::scope));
                 // A refcount bump: the skmsg stays a slice of the frame buffer
                 // through parsing rather than being copied per message.
-                if let Some(provider) = self.runtime.crypto_provider() {
+                let decrypt_result = if let Some(provider) = self.runtime.crypto_provider() {
                     wacore::libsignal::protocol::group_decrypt_shared_with_provider(
                         &*provider,
                         payload.ciphertext.clone(),
@@ -2487,8 +2636,16 @@ impl Client {
                         &sender_key_name,
                     )
                     .await
-                }
+                };
+                (receive, decrypt_result)
             };
+            let journal = receive
+                .as_ref()
+                .filter(|_| decrypt_result.is_ok())
+                .map(live_receive::LiveReceivePhase::expect_journal);
+            if let Some(receive) = &receive {
+                receive.seal();
+            }
 
             match decrypt_result {
                 Ok(padded_plaintext) => {
@@ -2527,6 +2684,7 @@ impl Client {
                                 annotations: payload.annotations(),
                                 producer: stanza_origin,
                                 receipt: None,
+                                journal: journal.clone(),
                             },
                             info,
                         )
@@ -2542,7 +2700,9 @@ impl Client {
                         // As the session path does: the report, then the nack.
                         // A refused report sends none and is owed to the
                         // redelivery, whose skmsg decrypts as a duplicate.
-                        let _ = self.handle_plaintext_failure(info, decrypt_fail_mode).await;
+                        let _ = self
+                            .handle_plaintext_failure(info, decrypt_fail_mode, journal.as_deref())
+                            .await;
                     }
                 }
                 Err(SignalProtocolError::DuplicatedMessage(iteration, counter)) => {
@@ -2760,6 +2920,7 @@ impl Client {
                 annotations,
                 producer: raw_pending::StanzaOrigin::new(),
                 receipt: None,
+                journal: None,
             },
             info,
         )
@@ -2778,6 +2939,7 @@ impl Client {
             stanza: slot.producer,
             position: slot.index,
         };
+        let journal = slot.journal.clone();
         let mut future = std::pin::pin!(self.handle_decrypted_plaintext_retained(
             enc_type,
             padded_plaintext,
@@ -2791,6 +2953,10 @@ impl Client {
             // Recoverable errors and cancellation keep raw ownership; the
             // terminal padding/decode checks release only their rejected slot.
             self.finish_retained_raw(origin);
+            // Nothing of it is journaled, so its advance waits for nothing.
+            if let Some(journal) = &journal {
+                journal.discharge();
+            }
         }
         result
     }
@@ -2808,6 +2974,7 @@ impl Client {
             annotations,
             producer: stanza_origin,
             receipt,
+            journal,
         } = slot;
         let origin = raw_pending::DeliveryOrigin {
             stanza: stanza_origin,
@@ -2925,12 +3092,14 @@ impl Client {
         if let Some(skdm) = msg.sender_key_distribution_message.as_option()
             && let Some(axolotl_bytes) = &skdm.axolotl_sender_key_distribution_message
         {
+            let receive = journal.as_ref().map(|journal| journal.scope());
             let result = self
-                .handle_sender_key_distribution_message(
+                .handle_sender_key_distribution_message_in(
                     &info.source.chat,
                     &info.source.sender,
                     &info.id,
                     axolotl_bytes,
+                    receive.as_ref(),
                 )
                 .await;
             if let Err(error) = result {
@@ -3103,6 +3272,7 @@ impl Client {
                                         receipt: receipt.clone(),
                                         storage_sender: None,
                                         consumer_claimed: true,
+                                        journal: journal.clone(),
                                     },
                                     app_state_key_share_job.is_some(),
                                 )
@@ -3178,6 +3348,7 @@ impl Client {
                             position: enc_index,
                         }),
                         receipt,
+                        journal,
                     ),
                 )
                 .await;
@@ -3203,6 +3374,33 @@ impl Client {
                 delivered,
                 ..Default::default()
             })
+        }
+    }
+
+    /// The session batch stops at this `<enc>` and leaves it and the rest to the
+    /// redelivery (`recovery_deferred`); the successful prefix is projected.
+    fn defer_session_rest(
+        &self,
+        outcome: &mut SessionBatchOutcome,
+        info: &Arc<MessageInfo>,
+        (enc_index, enc_type): (usize, &'static str),
+        rest: impl Iterator<Item = EncPayload>,
+    ) {
+        outcome.recovery_deferred = true;
+        outcome.had_failure = true;
+        self.report_enc_decrypt_failure(
+            info,
+            enc_index,
+            enc_type,
+            EncDecryptFailureReason::NotAttempted,
+        );
+        for remaining in rest {
+            self.report_enc_decrypt_failure(
+                info,
+                remaining.enc_index,
+                remaining.enc_type.as_wire_str(),
+                EncDecryptFailureReason::NotAttempted,
+            );
         }
     }
 
@@ -3233,11 +3431,24 @@ impl Client {
         session_mutex: &Arc<async_lock::Mutex<()>>,
         session_guard: &mut Option<async_lock::MutexGuardArc<()>>,
         account_fence: &mut IncomingAccountFence,
-        deferred: &mut Vec<DeferredPlaintext>,
+        (deferred, receive, (permit, lane_generation)): (
+            &mut Vec<DeferredPlaintext>,
+            &mut Option<live_receive::LiveReceivePhase>,
+            (Option<&MessagePermit>, u64),
+        ),
         stanza_origin: raw_pending::StanzaOrigin,
     ) -> MigrationDecryptResult {
         if !parsed_message.is_available() || !sender_jid.is_lid() {
             return MigrationDecryptResult::NotDecrypted(None, None);
+        }
+        // An earlier `<enc>` of this batch returned its advance held by the
+        // live receive, and the migration reads and moves this sender's
+        // sessions without the receive's scope: it would wait for the
+        // receive, whose plaintexts are handled only after this loop. Its
+        // payloads are left for the redelivery, whose first `<enc>` then
+        // decrypts as a duplicate, as the identity recovery defers.
+        if deferred.iter().any(|plaintext| plaintext.journal.is_some()) {
+            return MigrationDecryptResult::Deferred;
         }
 
         let Some(pn) = self.lid_pn_cache.get_phone_number(&sender_jid.user).await else {
@@ -3296,6 +3507,7 @@ impl Client {
             return MigrationDecryptResult::NotDecrypted(None, None);
         }
 
+        hold_uncovered_session_decrypt(self, receive, adapter, permit, lane_generation);
         match decrypt_session_message(
             parsed_message,
             signal_address,
@@ -3330,6 +3542,7 @@ impl Client {
                     padding_version,
                     enc_index,
                     annotations,
+                    receive.as_ref(),
                 );
                 MigrationDecryptResult::Decrypted
             }
@@ -3801,7 +4014,7 @@ mod adv_tests {
                         &sender,
                         crate::types::events::DecryptFailMode::Show,
                         None,
-                        (raw_pending::StanzaOrigin::new(), fence),
+                        ((raw_pending::StanzaOrigin::new(), fence), &mut None),
                         &mut permit_slot,
                         lane_generation,
                     )

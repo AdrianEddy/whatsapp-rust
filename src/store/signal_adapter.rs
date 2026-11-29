@@ -3,6 +3,7 @@ use crate::store::persistence_manager::PersistenceManager;
 use crate::store::signal_cache::SignalStoreCache;
 use async_trait::async_trait;
 use std::sync::Arc;
+use wacore::store::signal_cache::ReceiveScope;
 
 /// A scoped, thread-local trust policy for current-thread crypto fixtures.
 /// Production deliberately trusts identities, so a real libsignal rejection
@@ -135,6 +136,9 @@ pub struct SessionAdapter(
     SharedDevice,
     // Cloned fanout stores keep the caller's locks until their task stops.
     #[allow(dead_code)] Option<Arc<Vec<async_lock::MutexGuardArc<()>>>>,
+    /// A live receive's decrypts: what they return is held until the
+    /// receive's plaintexts are journaled (`LiveReceiveHold`).
+    Option<ReceiveScope>,
 );
 #[derive(Clone)]
 pub struct IdentityAdapter(SharedDevice);
@@ -143,18 +147,29 @@ pub struct PreKeyAdapter(SharedDevice);
 #[derive(Clone)]
 pub struct SignedPreKeyAdapter(SharedDevice);
 
+/// The sender-key store; under a live receive's scope what it stores is
+/// held until the receive's plaintexts are journaled (`LiveReceiveHold`).
 #[derive(Clone)]
-pub struct SenderKeyAdapter(SharedDevice);
+pub struct SenderKeyAdapter(SharedDevice, Option<ReceiveScope>);
 
 impl SenderKeyAdapter {
     /// Build a standalone sender-key store without constructing the full
     /// five-store [`SignalProtocolStoreAdapter`]. Used on the SKDM-processing
     /// path, which only needs the sender-key store.
     pub fn new(persistence_manager: Arc<PersistenceManager>, cache: Arc<SignalStoreCache>) -> Self {
-        Self(SharedDevice {
-            persistence_manager,
-            cache,
-        })
+        Self(
+            SharedDevice {
+                persistence_manager,
+                cache,
+            },
+            None,
+        )
+    }
+
+    /// This store under a live receive's `scope`.
+    pub fn receiving(mut self, scope: Option<ReceiveScope>) -> Self {
+        self.1 = scope;
+        self
     }
 }
 
@@ -180,11 +195,11 @@ impl SignalProtocolStoreAdapter {
             cache,
         };
         Self {
-            session_store: SessionAdapter(shared.clone(), None),
+            session_store: SessionAdapter(shared.clone(), None, None),
             identity_store: IdentityAdapter(shared.clone()),
             pre_key_store: PreKeyAdapter(shared.clone()),
             signed_pre_key_store: SignedPreKeyAdapter(shared.clone()),
-            sender_key_store: SenderKeyAdapter(shared),
+            sender_key_store: SenderKeyAdapter(shared, None),
         }
     }
 
@@ -192,6 +207,13 @@ impl SignalProtocolStoreAdapter {
     pub(crate) fn with_session_fence(mut self, fence: Vec<async_lock::MutexGuardArc<()>>) -> Self {
         self.session_store.1 = Some(Arc::new(fence));
         self
+    }
+
+    /// Put the session and sender-key stores under a live receive's `scope`
+    /// (none: an ordinary store's), for the receive's decrypts.
+    pub(crate) fn set_receive(&mut self, scope: Option<ReceiveScope>) {
+        self.session_store.2.clone_from(&scope);
+        self.sender_key_store.1 = scope;
     }
 
     pub fn as_signal_stores(&mut self) -> wacore::send::SignalStores<'_> {
@@ -215,7 +237,7 @@ impl SessionStore for SessionAdapter {
         let device = self.0.device();
         self.0
             .cache
-            .peek_session(address, &*device.backend)
+            .peek_session_in(address, &*device.backend, self.2.as_ref())
             .await
             .map(|record| record.map(|record| (*record).clone()))
             .map_err(signal_err("backend"))
@@ -240,7 +262,7 @@ impl SessionStore for SessionAdapter {
         let device = self.0.device();
         self.0
             .cache
-            .checkout_session(address, &*device.backend)
+            .checkout_session_in(address, &*device.backend, self.2.as_ref())
             .await
             .map(|(record, checkout)| (record, Some(checkout)))
             .map_err(signal_err("backend"))
@@ -251,11 +273,14 @@ impl SessionStore for SessionAdapter {
         address: &ProtocolAddress,
     ) -> Option<Result<(Option<SessionRecord>, Option<SessionCheckoutKey>), SignalProtocolError>>
     {
-        self.0.cache.try_checkout_session(address).map(|result| {
-            result
-                .map(|(record, checkout)| (record, Some(checkout)))
-                .map_err(signal_err("backend"))
-        })
+        self.0
+            .cache
+            .try_checkout_session_in(address, self.2.as_ref())
+            .map(|result| {
+                result
+                    .map(|(record, checkout)| (record, Some(checkout)))
+                    .map_err(signal_err("backend"))
+            })
     }
 
     fn try_store_session_from_checkout(
@@ -303,6 +328,45 @@ impl SessionStore for SessionAdapter {
         )
     }
 
+    // A live receive's decrypt returns its advance held, `replaced` kept as
+    // what the address held before it; any other store drops `replaced`.
+    // Under a receive's scope a commit without a checkout key is refused:
+    // every checkout this store issues carries one, and libsignal's keyless
+    // fallback (`store_session`) would store the advance unheld, flushable
+    // before its plaintext is journaled. The decrypt fails as a stale
+    // checkout's does, and nothing is stored.
+    fn try_store_received_session_replacing(
+        &mut self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        replaced: SessionRecord,
+        checkout: Option<SessionCheckoutKey>,
+        had_session: bool,
+        consumed_prekey: Option<PreKeyId>,
+    ) -> SessionCheckoutStoreResult {
+        let Some(scope) = &self.2 else {
+            return self.try_store_received_session_from_checkout(
+                address,
+                record,
+                checkout,
+                had_session,
+                consumed_prekey,
+            );
+        };
+        let Some(checkout) = checkout else {
+            return SessionCheckoutStoreResult::Rejected;
+        };
+        self.0.cache.restore_session_held(
+            address,
+            record,
+            replaced,
+            checkout,
+            had_session,
+            consumed_prekey.map(Into::into),
+            scope,
+        )
+    }
+
     async fn complete_session_checkout(&mut self) {
         self.0.cache.complete_session_checkout().await;
     }
@@ -311,7 +375,10 @@ impl SessionStore for SessionAdapter {
         &self,
         address: &ProtocolAddress,
     ) -> Option<Result<bool, SignalProtocolError>> {
-        self.0.cache.try_has_session(address).map(Ok)
+        self.0
+            .cache
+            .try_has_session_in(address, self.2.as_ref())
+            .map(Ok)
     }
 
     // Hand-desugared (see `BoxFut`): a cached answer skips the device lock
@@ -332,7 +399,7 @@ impl SessionStore for SessionAdapter {
             let device = self.0.device();
             self.0
                 .cache
-                .has_session(address, &*device.backend)
+                .has_session_in(address, &*device.backend, self.2.as_ref())
                 .await
                 .map_err(signal_err("backend"))
         })
@@ -351,10 +418,17 @@ impl SessionStore for SessionAdapter {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        match self.0.cache.try_put_session(address, record) {
+        match self
+            .0
+            .cache
+            .try_put_session_in(address, record, self.2.as_ref())
+        {
             Ok(()) => Box::pin(ready(Ok(()))),
             Err(record) => Box::pin(async move {
-                self.0.cache.put_session(address, record).await;
+                self.0
+                    .cache
+                    .put_session_in(address, record, self.2.as_ref())
+                    .await;
                 Ok(())
             }),
         }
@@ -613,7 +687,10 @@ impl wacore::libsignal::protocol::SenderKeyStore for SenderKeyAdapter {
         sender_key_name: &SenderKeyName,
         record: wacore::libsignal::protocol::SenderKeyRecord,
     ) -> wacore::libsignal::protocol::error::Result<()> {
-        self.0.cache.put_sender_key(sender_key_name, record).await;
+        self.0
+            .cache
+            .put_sender_key_in(sender_key_name, record, self.1.as_ref())
+            .await;
         Ok(())
     }
 
@@ -629,7 +706,7 @@ impl wacore::libsignal::protocol::SenderKeyStore for SenderKeyAdapter {
         // this clones the inner record (unchanged from the prior behavior).
         self.0
             .cache
-            .get_sender_key(sender_key_name, &*device.backend)
+            .get_sender_key_in(sender_key_name, &*device.backend, self.1.as_ref())
             .await
             .map(|opt| opt.map(Arc::unwrap_or_clone))
             .map_err(signal_err("backend"))

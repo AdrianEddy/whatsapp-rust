@@ -383,6 +383,48 @@ impl InboundCommitBatcher {
     }
 }
 
+/// A point a test parks a stanza at: once armed, the first stanza to reach it
+/// announces itself and waits for the release.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestPause {
+    armed: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl TestPause {
+    pub(crate) fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn point(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    /// Returns once a stanza is parked here.
+    pub(crate) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[cfg(test)]
+impl InboundCommitBatcher {
+    /// Where a stanza that suspended its permit holds none
+    /// (`with_stanza_permit_suspended`).
+    pub(crate) fn suspension_pause(&self) -> &TestPause {
+        &self.live_retention.suspension_pause
+    }
+}
+
 #[cfg(any(test, feature = "bench-harness"))]
 impl Client {
     #[cfg(test)]
@@ -1694,9 +1736,13 @@ impl Client {
                 )
                 .await
             };
-            // Permit still held: no stanza can be mid-decrypt while the cache
-            // is settled. Flush-before-clear preserves in-flight sender-key
-            // advances (a disconnect is not a logout); a failed or
+            // Permits still held: a decrypt under a permit of this drain pool
+            // has enqueued its plaintexts before letting go of the permit, and
+            // every other decrypt in flight (a live stanza's, one this
+            // teardown's generation bump retired) holds its advances out of
+            // this flush until its rows are durable (`Client::drain_covers`,
+            // `live_receive`). Flush-before-clear preserves in-flight
+            // sender-key advances (a disconnect is not a logout); a failed or
             // non-durable commit leaves entries restored, whose ratchets must
             // drop with them instead of persisting rowless.
             if durable && !self.inbound_commit_batch.has_entries() {
@@ -1708,9 +1754,10 @@ impl Client {
                     }
                     // Committed/acked state the server never redelivers: keep
                     // it resident so the next successful flush persists it.
-                    // Safe to carry across the reconnect — the teardown
-                    // generation bump plus the post-permit re-check mean no
-                    // late decrypt can mix rowless advances into it.
+                    // Safe to carry across the reconnect — a decrypt that
+                    // outlives this settle runs on a retired connection, so
+                    // the drain no longer covers it and it holds what it
+                    // advances (`Client::drain_covers`).
                     Err(e) => {
                         log::error!(
                             "cleanup_connection_state: signal cache flush failed, keeping cache to avoid dropping Signal state: {e:?}"
@@ -2168,6 +2215,14 @@ impl Client {
                     );
                 }
             };
+            // The rows are durable: a live receive's advance may now be
+            // flushed, before the hook runs, so the hook and what it publishes
+            // see the message committed (`live_receive`).
+            for delivery in pending.iter() {
+                if let Some(journal) = &delivery.journal {
+                    journal.discharge();
+                }
+            }
             if dispatch_gate {
                 let mut scratch = Vec::new();
                 for delivery in deliveries.iter() {
@@ -3894,6 +3949,7 @@ mod tests {
                     stanza: origin,
                     position,
                 }),
+                journal: None,
             }
         };
         let arrivals: Arc<[PendingDelivery]> = vec![
@@ -3930,6 +3986,7 @@ mod tests {
             storage_sender: None,
             consumer_claimed: claimed,
             origin: None,
+            journal: None,
         };
         let outcome = client
             .commit_pending_batch_result(
@@ -4641,6 +4698,7 @@ mod tests {
                 stanza: raw_pending::StanzaOrigin::new(),
                 position: 0,
             }),
+            journal: None,
         };
         client.commit_or_batch_pending(make(), false).await;
         assert_eq!(

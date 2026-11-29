@@ -10,6 +10,7 @@ use wacore::libsignal::protocol::{
 };
 use wacore::message_processing::EncType;
 use wacore::messages::MessageUtils;
+use wacore::store::signal_cache::ReceiveScope;
 use wacore::types::jid::{JidExt, make_sender_key_name};
 use wacore_binary::Node;
 use wacore_binary::{Jid, JidExt as _};
@@ -314,26 +315,47 @@ impl<'a> Signal<'a> {
         sender_jid: &Jid,
         distribution: &[u8],
     ) -> Result<(), SignalError> {
-        self.process_sender_key_distribution_cached(group_jid, sender_jid, distribution)
+        self.process_sender_key_distribution_cached(group_jid, sender_jid, distribution, None)
             .await?;
         self.client.flush_signal_cache_batch_safe().await?;
         Ok(())
     }
 
     /// Cache-only variant for the inbound message pipeline, whose enclosing
-    /// commit owns the batched durability flush.
+    /// commit owns the batched durability flush. Under a live receive's
+    /// `receive` scope (the plaintext that carried the distribution), the
+    /// chain is stored held by that receive until its plaintexts are
+    /// journaled (`LiveReceiveHold`).
     pub(crate) async fn process_sender_key_distribution_cached(
         &self,
         group_jid: &Jid,
         sender_jid: &Jid,
         distribution: &[u8],
+        receive: Option<&ReceiveScope>,
     ) -> Result<(), SignalError> {
         let distribution = decode_sender_key_distribution(distribution)?;
         let sender_address = sender_jid.to_protocol_address();
         let sender_key_name = make_sender_key_name(group_jid, &sender_address);
-        let mut store = self.client.sender_key_adapter();
+        let mut store = self.client.sender_key_adapter().receiving(receive.cloned());
+        // A chain the receive already holds (its own `<enc>` decrypted it)
+        // takes no chain lock: nothing else reaches the chain until the
+        // receive settles, and the lock may be held by a decrypt that waits
+        // for the receive.
+        let held = match receive {
+            Some(scope) => {
+                self.client
+                    .signal_cache
+                    .sender_key_held_by(&sender_key_name, scope)
+                    .await
+            }
+            None => false,
+        };
         let chain_lock = store.sender_key_lock(&sender_key_name).await;
-        let chain_guard = chain_lock.lock().await;
+        let chain_guard = if held {
+            None
+        } else {
+            Some(chain_lock.lock().await)
+        };
 
         let mut record = store
             .load_sender_key(&sender_key_name)
@@ -352,7 +374,7 @@ impl<'a> Signal<'a> {
             if self
                 .client
                 .signal_cache
-                .get_sender_key(&legacy, &*device.backend)
+                .get_sender_key_in(&legacy, &*device.backend, receive)
                 .await?
                 .is_some()
             {
@@ -361,7 +383,7 @@ impl<'a> Signal<'a> {
                 if let Some(previous) = self
                     .client
                     .signal_cache
-                    .get_sender_key(&legacy, &*device.backend)
+                    .get_sender_key_in(&legacy, &*device.backend, receive)
                     .await?
                 {
                     record.inherit_receiver_state(

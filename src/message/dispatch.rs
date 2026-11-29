@@ -418,7 +418,7 @@ impl Client {
             track_commit,
             pre_decrypted,
             None,
-            (None, None),
+            (None, None, None),
         )
         .await
     }
@@ -430,9 +430,10 @@ impl Client {
         track_commit: bool,
         pre_decrypted: Option<Arc<wa::Message>>,
         carrier: Option<(Option<u32>, bytes::Bytes)>,
-        (origin, receipt): (
+        (origin, receipt, journal): (
             Option<raw_pending::DeliveryOrigin>,
             Option<Arc<live_retention::ReceiptScope>>,
+            Option<Arc<live_receive::JournalObligation>>,
         ),
     ) -> InboundCommitState {
         wacore::telemetry::recv("decrypted");
@@ -449,6 +450,7 @@ impl Client {
                 receipt,
                 storage_sender: None,
                 consumer_claimed: false,
+                journal,
             },
             track_commit,
         )

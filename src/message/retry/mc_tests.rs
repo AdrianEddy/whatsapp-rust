@@ -1424,8 +1424,10 @@ async fn refused_report_withholds_bot_payload_answer() {
 /// checked, reported nothing and left the plaintext with the client. When the
 /// stanza comes back the replay finds the plaintext unusable and reports it
 /// before the redelivery is answered. A refused report leaves the redelivery
-/// unanswered and is made before the next one, which is answered as the
-/// duplicate it is.
+/// unanswered and is made before the next one. The cancelled delivery's
+/// advance was put back with it (WF31: its plaintext was never journaled), so
+/// that next one decrypts again into the same unusable plaintext and is
+/// answered as a first delivery is, with a nack, its report already made.
 #[tokio::test]
 async fn cancelled_plaintext_reported_on_replay() {
     let (hook, script) = scripted(&[Step::Fail, Step::Commit, Step::Commit]);
@@ -1494,18 +1496,17 @@ async fn cancelled_plaintext_reported_on_replay() {
     );
     assert!(f.undecryptable.is_empty(), "and published nothing");
 
-    // The next delivery makes the owed report first, then is answered as the
-    // duplicate it is.
+    // The next delivery makes the owed report first, then decrypts again and
+    // is nacked for its unusable plaintext, which is reported already.
     f.deliver(&stanza).await;
     let again = script.next_call().await;
     assert_eq!(again.id(), "WF5-REPLAY-1");
     assert_eq!(again.cause, refused.cause);
     assert_eq!(f.next_undecryptable().await.info.id, "WF5-REPLAY-1");
     let answer = f.next_frame_for("WF5-REPLAY-1").await;
-    assert!(
-        is_delivery_receipt(&answer),
-        "the duplicate is answered: {answer:?}"
-    );
+    assert!(is_nack(&answer), "the redelivery is nacked: {answer:?}");
+    assert!(script.calls.is_empty(), "the report is made once");
+    assert!(f.undecryptable.is_empty(), "and published once");
 }
 
 /// The pending-journal row of `info`'s message, decoded: a direct or status

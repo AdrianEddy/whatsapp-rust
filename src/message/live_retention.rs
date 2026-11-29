@@ -28,6 +28,11 @@ pub(super) struct LiveRetention {
     pub(super) forbid_access: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     stage_release: tokio::sync::Notify,
+    /// Before a stanza's decrypts, past its admission.
+    #[cfg(test)]
+    pub(super) admitted_pause: super::commit_batch::TestPause,
+    #[cfg(test)]
+    pub(super) suspension_pause: super::commit_batch::TestPause,
 }
 #[derive(Default)]
 struct Budget {
@@ -73,6 +78,10 @@ struct RetainedDelivery {
     receipt: Option<Arc<ReceiptScope>>,
     storage_sender: Option<Arc<str>>,
     consumer_claimed: bool,
+    /// The live receive this plaintext belongs to (`live_receive`), for the
+    /// commit that makes its row durable to discharge, whichever plaintext of
+    /// the message that commit is for.
+    journal: Option<Arc<super::live_receive::JournalObligation>>,
 }
 
 impl Clone for RetainedDelivery {
@@ -91,6 +100,7 @@ impl Clone for RetainedDelivery {
             receipt: self.receipt.clone(),
             storage_sender: self.storage_sender.clone(),
             consumer_claimed: self.consumer_claimed,
+            journal: self.journal.clone(),
         }
     }
 }
@@ -118,6 +128,7 @@ impl RetainedDelivery {
             receipt: item.receipt.clone(),
             storage_sender: item.storage_sender.clone(),
             consumer_claimed: item.consumer_claimed,
+            journal: item.journal.clone(),
         }
     }
 
@@ -150,6 +161,7 @@ impl RetainedDelivery {
         item.retention = Some(Arc::clone(&self.retention));
         item.storage_sender = self.storage_sender.clone();
         item.consumer_claimed = self.consumer_claimed;
+        item.journal = self.journal.clone();
         Ok(item)
     }
 
@@ -1092,6 +1104,7 @@ mod tests {
             receipt: None,
             storage_sender: None,
             consumer_claimed: false,
+            journal: None,
         };
         let worker = item.retention.clone().expect("existing live charge");
         assert_eq!(lock(&retention.budget).admissions, 1);

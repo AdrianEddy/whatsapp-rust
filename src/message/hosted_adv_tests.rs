@@ -485,7 +485,7 @@ async fn hosted_lid_participant_send_and_receive_use_one_account_before_device_l
             &hosted,
             crate::types::events::DecryptFailMode::Show,
             None,
-            (raw_pending::StanzaOrigin::new(), fence),
+            ((raw_pending::StanzaOrigin::new(), fence), &mut None),
             &mut processing_permit,
             generation,
         ),
