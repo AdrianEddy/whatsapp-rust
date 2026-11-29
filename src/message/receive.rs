@@ -968,11 +968,7 @@ impl Client {
             // Pre-decrypt: this stanza has no ratchet advances of its own yet,
             // so releasing its permit for the quiesced flush exposes nothing.
             let (suspension, durable) = self
-                .with_stanza_permit_suspended(
-                    &mut processing_permit,
-                    lane_generation,
-                    self.commit_inbound_batch_quiesced(Some(lane_generation)),
-                )
+                .commit_inbound_batch_with_permit_suspended(&mut processing_permit, lane_generation)
                 .await;
             if suspension == PermitSuspension::Reconnected {
                 self.report_stanza_not_attempted(
@@ -1016,10 +1012,9 @@ impl Client {
             }
             if self.inbound_commit_batch.is_active() && self.inbound_commit_batch.has_entries() {
                 let (suspension, durable) = self
-                    .with_stanza_permit_suspended(
+                    .commit_inbound_batch_with_permit_suspended(
                         &mut processing_permit,
                         lane_generation,
-                        self.commit_inbound_batch_quiesced(Some(lane_generation)),
                     )
                     .await;
                 if suspension == PermitSuspension::Reconnected {
@@ -1072,10 +1067,9 @@ impl Client {
                 && self.inbound_commit_batch.has_entries()
             {
                 let (suspension, durable) = self
-                    .with_stanza_permit_suspended(
+                    .commit_inbound_batch_with_permit_suspended(
                         &mut processing_permit,
                         lane_generation,
-                        self.commit_inbound_batch_quiesced(Some(lane_generation)),
                     )
                     .await;
                 if suspension == PermitSuspension::Reconnected {
@@ -1888,7 +1882,10 @@ impl Client {
                         // already enqueued per-payload, so the release exposes
                         // nothing. A failed commit restores the entries, so the
                         // flush must be skipped too: the retry then fails and
-                        // the message is redelivered.
+                        // the message is redelivered. Live, the stanza keeps
+                        // its permit and locks and flushes under the flush gate
+                        // (`signal_flush_order`), which comes after both in the
+                        // lock order.
                         if self.inbound_commit_batch.is_active() {
                             // A companion in another lane can hold a permit
                             // while waiting on this account lock. Release both
@@ -1905,33 +1902,40 @@ impl Client {
                             };
                             drop(session_guard.take());
                             account_fence.guard = None;
-                            let self_for_work = Arc::clone(&self);
-                            let (suspension, flushed) = self
-                                .with_stanza_permit_suspended(
-                                    permit_slot,
-                                    lane_generation,
-                                    async move {
-                                        if !self_for_work
-                                            .commit_inbound_batch_holding_permit()
-                                            .await
-                                        {
-                                            return false;
-                                        }
-                                        // Flush immediately so the backend is
-                                        // updated BEFORE the retry decrypt:
-                                        // `is_trusted_identity` reads the
-                                        // backend, not the cache.
-                                        if self_for_work
-                                            .connection_generation
-                                            .load(Ordering::Acquire)
-                                            != lane_generation
-                                        {
-                                            return false;
-                                        }
-                                        self_for_work.flush_signal_cache().await.is_ok()
-                                    },
-                                )
-                                .await;
+                            let (suspension, flushed) = match self
+                                .suspend_stanza_permit(permit_slot, lane_generation)
+                                .await
+                            {
+                                None => (PermitSuspension::Reconnected, false),
+                                Some(quiescence) => {
+                                    // Flush immediately so the backend is
+                                    // updated BEFORE the retry decrypt:
+                                    // `is_trusted_identity` reads the
+                                    // backend, not the cache. The quiescence
+                                    // orders the flush only while its pool is
+                                    // the current one (`signal_flush_order`).
+                                    let flushed = self
+                                        .commit_inbound_batch_holding_permit(&quiescence)
+                                        .await
+                                        && self.connection_generation.load(Ordering::Acquire)
+                                            == lane_generation
+                                        && match self.signal_flush_order(Some(&quiescence)).await {
+                                            Some(order) => {
+                                                self.write_signal_cache(&order).await.is_ok()
+                                            }
+                                            None => false,
+                                        };
+                                    (
+                                        self.resume_stanza_permit(
+                                            permit_slot,
+                                            quiescence,
+                                            lane_generation,
+                                        )
+                                        .await,
+                                        flushed,
+                                    )
+                                }
+                            };
                             if suspension == PermitSuspension::Reconnected {
                                 outcome.interrupted = true;
                                 self.report_enc_decrypt_failure(
@@ -2001,7 +2005,32 @@ impl Client {
                                 );
                                 continue;
                             }
-                        } else if let Err(e) = self.flush_signal_cache().await {
+                        } else if let Err(e) = match self.signal_flush_order(None).await {
+                            Some(order) => self.write_signal_cache(&order).await,
+                            None => {
+                                // Back in drain mode under the flush gate: a
+                                // teardown re-armed the batcher, so this
+                                // stanza's connection is over and the drain
+                                // that follows doesn't cover its flush. Its
+                                // payloads are left for the redelivery.
+                                outcome.interrupted = true;
+                                self.report_enc_decrypt_failure(
+                                    info,
+                                    enc_index,
+                                    enc_type,
+                                    EncDecryptFailureReason::NotAttempted,
+                                );
+                                for remaining in payloads_iter {
+                                    self.report_enc_decrypt_failure(
+                                        info,
+                                        remaining.enc_index,
+                                        remaining.enc_type.as_wire_str(),
+                                        EncDecryptFailureReason::NotAttempted,
+                                    );
+                                }
+                                return (outcome, deferred, Some(timer));
+                            }
+                        } {
                             log::warn!(
                                 "Failed to flush identity deletion for {}: {e:?}",
                                 address.observe()

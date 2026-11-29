@@ -12,6 +12,7 @@ use super::raw_pending::{
     MAX_PENDING_BYTES, Occurrence, OwedReport, PendingDelivery, PendingJournal,
 };
 use super::*;
+use crate::client::MessageQuiescence;
 use crate::flush_scope::DrainOutcome;
 use portable_atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -179,6 +180,17 @@ impl PendingStorage {
     fn arena(&self) -> PendingEncodeArenaGuard<'_> {
         self.arena.borrow()
     }
+}
+
+/// What orders a drain commit's whole-cache Signal flush.
+#[derive(Clone, Copy)]
+pub(super) enum DrainFlush<'q> {
+    /// The full quiescence the commit runs under (`Client::signal_flush_order`).
+    Quiesced(&'q MessageQuiescence),
+    /// A test fixture's commit, which holds no quiescence: its flush is the
+    /// raw, unordered one.
+    #[cfg(test)]
+    Unordered,
 }
 
 pub(crate) struct InboundCommitBatcher {
@@ -419,9 +431,21 @@ impl TestPause {
 #[cfg(test)]
 impl InboundCommitBatcher {
     /// Where a stanza that suspended its permit holds none
-    /// (`with_stanza_permit_suspended`).
+    /// (`resume_stanza_permit`).
     pub(crate) fn suspension_pause(&self) -> &TestPause {
         &self.live_retention.suspension_pause
+    }
+
+    /// Where a drain commit's Signal flush parks, its rows durable and its
+    /// flush not yet ordered (`drain_signal_flush_result`).
+    pub(crate) fn drain_flush_pause(&self) -> &TestPause {
+        &self.live_retention.drain_flush_pause
+    }
+
+    /// Where a batch-safe flush parks once it has found the batcher live,
+    /// before the flush gate (`flush_signal_cache_batch_safe`).
+    pub(crate) fn live_flush_pause(&self) -> &TestPause {
+        &self.live_retention.live_flush_pause
     }
 }
 
@@ -1210,7 +1234,7 @@ impl Client {
                 .await?
                 .unwrap_or(retained);
             anyhow::ensure!(
-                self.commit_pending_batch_result(retained.into(), BatchOrigin::Live, None, false)
+                self.commit_live_batch_result(retained.into(), false)
                     .await
                     .delivered(),
                 "retained producer has not recovered before decrypt"
@@ -1248,7 +1272,7 @@ impl Client {
         // before decrypt advances the incoming ratchet, without acknowledging
         // the incoming stanza. Refusal leaves its ciphertext untouched.
         anyhow::ensure!(
-            self.commit_pending_batch_result(predecessor.into(), BatchOrigin::Live, None, false)
+            self.commit_live_batch_result(predecessor.into(), false)
                 .await
                 .delivered(),
             "predecessor hook has not recovered before decrypt"
@@ -1427,7 +1451,7 @@ impl Client {
                     }
                 };
             let outcome = self
-                .commit_pending_batch_result(Arc::clone(&items), BatchOrigin::Live, None, true)
+                .commit_live_batch_result(Arc::clone(&items), true)
                 .await;
             if durable && !outcome.delivered() {
                 for item in items.iter() {
@@ -1484,17 +1508,17 @@ impl Client {
         self: &Arc<Self>,
         expected_generation: Option<u64>,
     ) -> bool {
-        let _permits = self.acquire_message_quiescence().await;
-        self.commit_inbound_batch_quiesced(expected_generation)
+        let quiescence = self.acquire_message_quiescence().await;
+        self.commit_inbound_batch_quiesced(expected_generation, &quiescence)
             .await
     }
 
     /// Commit the accumulated drain batch while the caller ALREADY HOLDS the
-    /// drain quiescence — every drain permit, so no stanza is mid-decrypt
-    /// while the commit's Signal flush persists the cache. Stanza workers get
-    /// here via `with_stanza_permit_suspended`: they release their own permit
-    /// first (re-acquiring afterwards); their already-enqueued entry rides
-    /// this batch, so the release does not expose uncommitted advances.
+    /// drain quiescence (`quiescence`) — every drain permit, so no stanza is
+    /// mid-decrypt while the commit's Signal flush persists the cache. Stanza
+    /// workers get here via `suspend_stanza_permit`: they release their own
+    /// permit first (re-acquiring afterwards); their already-enqueued entry
+    /// rides this batch, so the release does not expose uncommitted advances.
     ///
     /// `expected_generation` stands the flush down if a reconnect reset the
     /// batcher while the caller waited for quiescence: the new connection
@@ -1503,6 +1527,7 @@ impl Client {
     pub(crate) async fn commit_inbound_batch_quiesced(
         self: &Arc<Self>,
         expected_generation: Option<u64>,
+        quiescence: &MessageQuiescence,
     ) -> bool {
         if let Some(generation) = expected_generation
             && self.connection_generation.load(Ordering::Acquire) != generation
@@ -1516,9 +1541,9 @@ impl Client {
         let durable = if entries.is_empty() {
             // An empty deferred tail may still contain dirty SKDM state. Its
             // receipts must wait for persistence, just as in the drain finisher.
-            self.drain_signal_flush_reporting().await
+            self.drain_signal_flush_reporting(quiescence).await
         } else {
-            self.commit_pending_batch(entries.into(), BatchOrigin::OfflineDrain, commit_ticket)
+            self.commit_drain_batch(entries.into(), commit_ticket, quiescence)
                 .await
         };
         if durable && self.inbound_commit_batch.live_transition_pending() {
@@ -1576,7 +1601,7 @@ impl Client {
         expected_epoch: Option<u64>,
         expected_generation: Option<u64>,
     ) -> anyhow::Result<()> {
-        let _permits = self.acquire_message_quiescence().await;
+        let quiescence = self.acquire_message_quiescence().await;
         if let Some(generation) = expected_generation
             && self.connection_generation.load(Ordering::Acquire) != generation
         {
@@ -1606,11 +1631,12 @@ impl Client {
             // permit, the SAME flush persists that caller's advance instead of
             // silently no-oping, so is_active() never has to stand in for "was
             // flushed". Idempotent and cheap when the cache is already clean.
-            self.drain_signal_flush_result().await
+            self.drain_signal_flush_result(DrainFlush::Quiesced(&quiescence))
+                .await
         } else {
-            self.commit_pending_batch_result(
+            self.commit_pending(
                 batch.entries.into(),
-                BatchOrigin::OfflineDrain,
+                Some(DrainFlush::Quiesced(&quiescence)),
                 batch.commit_ticket,
                 true,
             )
@@ -1719,22 +1745,23 @@ impl Client {
     /// On timeout (stalled permit holder / hung hook) the cache is cleared
     /// WITHOUT flushing: everything dirty then belongs to uncommitted
     /// entries, and dropping both sides keeps redelivery consistent.
+    ///
+    /// The flush is ordered by the quiescence (`Client::signal_flush_order`):
+    /// its pool is retired only by this teardown's own install of the next
+    /// drain pool, which follows, with the batcher's re-arm, under the flush
+    /// gate (`cleanup_connection_state`).
     pub(crate) async fn teardown_inbound_commits_bounded(
         self: &Arc<Self>,
         limit: std::time::Duration,
     ) -> DrainOutcome {
         let settle = async {
-            let _permits = self.acquire_message_quiescence().await;
+            let quiescence = self.acquire_message_quiescence().await;
             let batch = self.inbound_commit_batch.take();
             let durable = if batch.is_empty() {
                 true
             } else {
-                self.commit_pending_batch(
-                    batch.entries.into(),
-                    BatchOrigin::OfflineDrain,
-                    batch.commit_ticket,
-                )
-                .await
+                self.commit_drain_batch(batch.entries.into(), batch.commit_ticket, &quiescence)
+                    .await
             };
             // Permits still held: a decrypt under a permit of this drain pool
             // has enqueued its plaintexts before letting go of the permit, and
@@ -1746,7 +1773,16 @@ impl Client {
             // non-durable commit leaves entries restored, whose ratchets must
             // drop with them instead of persisting rowless.
             if durable && !self.inbound_commit_batch.has_entries() {
-                match self.flush_signal_cache().await {
+                let flushed = match self.signal_flush_order(Some(&quiescence)).await {
+                    Some(order) => self.write_signal_cache(&order).await,
+                    // Draining again under a live pool (a connect's reset ran
+                    // ahead of this teardown): one live permit orders no
+                    // whole-cache flush, so the cache stays.
+                    None => Err(anyhow::anyhow!(
+                        "the batcher drains and this quiescence doesn't exclude its pool"
+                    )),
+                };
+                match flushed {
                     Ok(()) => {
                         self.flush_offline_receipts();
                         self.signal_cache.clear_after_flush().await;
@@ -1843,36 +1879,70 @@ impl Client {
     /// because an SKDM receipt must never be sent while its sender-key state
     /// is only in the cache. On failure the cache keeps its dirty entries for
     /// a later retry.
-    fn drain_signal_flush_reporting(&self) -> impl Future<Output = bool> + '_ {
-        futures::FutureExt::map(self.drain_signal_flush_result(), |flushed| flushed.is_ok())
+    fn drain_signal_flush_reporting<'a>(
+        &'a self,
+        quiescence: &'a MessageQuiescence,
+    ) -> impl Future<Output = bool> + 'a {
+        futures::FutureExt::map(
+            self.drain_signal_flush_result(DrainFlush::Quiesced(quiescence)),
+            |flushed| flushed.is_ok(),
+        )
     }
 
-    /// [`Self::drain_signal_flush_reporting`], with the flush's failure.
-    async fn drain_signal_flush_result(&self) -> anyhow::Result<()> {
-        #[cfg(test)]
-        if self
-            .inbound_commit_batch
-            .fail_flushes
-            .load(Ordering::Acquire)
-        {
-            return Err(anyhow::anyhow!("a test's injected flush failure"));
-        }
-        self.flush_signal_cache().await.inspect_err(|e| {
-            log::error!(
-                "Failed to flush signal cache (commit_batch): {e:?}; holding buffered receipts for redelivery"
-            );
+    /// [`Self::drain_signal_flush_reporting`], with the flush's failure. A
+    /// quiescence whose pool a teardown retired meanwhile (its settle timed
+    /// out on this holder) orders nothing: the next connection's drain may be
+    /// decrypting under the new pool, so the flush is refused, and the batch
+    /// stays unacked for that drain or the redelivery. Boxed: the drain's
+    /// commit and the keepalive loop's teardown await it inline, once per
+    /// batch, and its whole-cache write is the largest state either holds.
+    fn drain_signal_flush_result<'a>(
+        &'a self,
+        flush: DrainFlush<'a>,
+    ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            if self
+                .inbound_commit_batch
+                .fail_flushes
+                .load(Ordering::Acquire)
+            {
+                return Err(anyhow::anyhow!("a test's injected flush failure"));
+            }
+            #[cfg(test)]
+            self.inbound_commit_batch.drain_flush_pause().point().await;
+            let flushed = match flush {
+                DrainFlush::Quiesced(quiescence) => {
+                    match self.signal_flush_order(Some(quiescence)).await {
+                        Some(order) => self.write_signal_cache(&order).await,
+                        None => Err(anyhow::anyhow!(
+                            "a teardown retired the drain pool this commit quiesced"
+                        )),
+                    }
+                }
+                #[cfg(test)]
+                DrainFlush::Unordered => self.flush_signal_cache().await,
+            };
+            flushed.inspect_err(|e| {
+                log::error!(
+                    "Failed to flush signal cache (commit_batch): {e:?}; holding buffered receipts for redelivery"
+                );
+            })
         })
     }
 
     /// Commit any accumulated entries while the caller ALREADY HOLDS the full
-    /// drain quiescence (mid-stanza recovery paths like UntrustedIdentity,
-    /// via `with_stanza_permit_suspended`), so a full-cache Signal flush that
-    /// follows cannot persist ratchet advances for entries without a durable
-    /// buffered row. Returns whether that follow-up flush is safe: on a
-    /// failed commit the entries are back in the batcher (unbuffered), and
+    /// drain quiescence (`quiescence`; mid-stanza recovery paths like
+    /// UntrustedIdentity, via `suspend_stanza_permit`), so a full-cache Signal
+    /// flush that follows cannot persist ratchet advances for entries without
+    /// a durable buffered row. Returns whether that follow-up flush is safe: on
+    /// a failed commit the entries are back in the batcher (unbuffered), and
     /// the caller must skip its flush.
     #[must_use = "a false result means the entries are back in the batcher and the follow-up Signal flush must be skipped"]
-    pub(crate) async fn commit_inbound_batch_holding_permit(self: &Arc<Self>) -> bool {
+    pub(crate) async fn commit_inbound_batch_holding_permit(
+        self: &Arc<Self>,
+        quiescence: &MessageQuiescence,
+    ) -> bool {
         let batch = self.inbound_commit_batch.take();
         if batch.is_empty() {
             return true;
@@ -1884,12 +1954,8 @@ impl Client {
         // would let new workers be mid-decrypt under it. The deferred-retry
         // loop completes the transition moments later, outside any raw-flush
         // window.
-        self.commit_pending_batch(
-            batch.entries.into(),
-            BatchOrigin::OfflineDrain,
-            batch.commit_ticket,
-        )
-        .await
+        self.commit_drain_batch(batch.entries.into(), batch.commit_ticket, quiescence)
+            .await
     }
 
     /// The entries whose payload the consumer hasn't seen: not claimed by a
@@ -2076,19 +2142,27 @@ impl Client {
         commit_ticket: Option<InboundCommitTicket>,
     ) -> bool {
         let pending: Arc<[PendingDelivery]> = items.iter().cloned().map(Into::into).collect();
-        self.commit_pending_batch(pending, origin, commit_ticket)
-            .await
-    }
-
-    pub(super) async fn commit_pending_batch(
-        self: &Arc<Self>,
-        items: Arc<[PendingDelivery]>,
-        origin: BatchOrigin,
-        commit_ticket: Option<InboundCommitTicket>,
-    ) -> bool {
-        self.commit_pending_batch_result(items, origin, commit_ticket, true)
+        self.commit_pending_batch_result(pending, origin, commit_ticket, true)
             .await
             .persisted()
+    }
+
+    /// Commit a drain batch taken under `quiescence`, which orders its Signal
+    /// flush (`Client::signal_flush_order`); returns whether it persisted.
+    pub(super) async fn commit_drain_batch(
+        self: &Arc<Self>,
+        items: Arc<[PendingDelivery]>,
+        commit_ticket: Option<InboundCommitTicket>,
+        quiescence: &MessageQuiescence,
+    ) -> bool {
+        self.commit_pending(
+            items,
+            Some(DrainFlush::Quiesced(quiescence)),
+            commit_ticket,
+            true,
+        )
+        .await
+        .persisted()
     }
 
     pub(super) async fn replay_pending_batch(
@@ -2096,11 +2170,23 @@ impl Client {
         items: Arc<[PendingDelivery]>,
         acknowledge: bool,
     ) -> bool {
-        self.commit_pending_batch_result(items, BatchOrigin::Live, None, acknowledge)
+        self.commit_live_batch_result(items, acknowledge)
             .await
             .delivered()
     }
 
+    /// Commit a live batch; the Signal cache is left to the coalesced flush.
+    async fn commit_live_batch_result(
+        self: &Arc<Self>,
+        items: Arc<[PendingDelivery]>,
+        acknowledge: bool,
+    ) -> PendingCommitOutcome {
+        self.commit_pending(items, None, None, acknowledge).await
+    }
+
+    /// A test fixture's commit of either origin. A drain commit here holds no
+    /// quiescence, so its Signal flush is the raw, unordered one.
+    #[cfg(test)]
     async fn commit_pending_batch_result(
         self: &Arc<Self>,
         items: Arc<[PendingDelivery]>,
@@ -2108,8 +2194,25 @@ impl Client {
         commit_ticket: Option<InboundCommitTicket>,
         acknowledge: bool,
     ) -> PendingCommitOutcome {
+        let drain = match origin {
+            BatchOrigin::Live => None,
+            BatchOrigin::OfflineDrain => Some(DrainFlush::Unordered),
+        };
+        self.commit_pending(items, drain, commit_ticket, acknowledge)
+            .await
+    }
+
+    /// `drain`: a drain commit, and what orders its Signal flush; `None` for a
+    /// live commit.
+    async fn commit_pending(
+        self: &Arc<Self>,
+        items: Arc<[PendingDelivery]>,
+        drain: Option<DrainFlush<'_>>,
+        commit_ticket: Option<InboundCommitTicket>,
+        acknowledge: bool,
+    ) -> PendingCommitOutcome {
         let future =
-            self.commit_pending_batch_result_inner(items, origin, commit_ticket, acknowledge);
+            self.commit_pending_batch_result_inner(items, drain, commit_ticket, acknowledge);
         let mut future = std::pin::pin!(future);
         std::future::poll_fn(|cx| poll_pending_commit(future.as_mut(), cx)).await
     }
@@ -2117,11 +2220,16 @@ impl Client {
     async fn commit_pending_batch_result_inner(
         self: &Arc<Self>,
         items: Arc<[PendingDelivery]>,
-        origin: BatchOrigin,
+        drain: Option<DrainFlush<'_>>,
         commit_ticket: Option<InboundCommitTicket>,
         acknowledge: bool,
     ) -> PendingCommitOutcome {
-        let is_drain = matches!(origin, BatchOrigin::OfflineDrain);
+        let is_drain = drain.is_some();
+        let origin = if is_drain {
+            BatchOrigin::OfflineDrain
+        } else {
+            BatchOrigin::Live
+        };
         debug_assert!(is_drain || commit_ticket.is_none());
         if items.is_empty() {
             debug_assert!(commit_ticket.is_none());
@@ -2244,7 +2352,9 @@ impl Client {
             // entries make the batch retryable THIS session — the retry
             // re-runs the full commit (rows → flush → hook → event → cleanup → ACK)
             // instead of parking the messages until a reconnect replay.
-            if is_drain && let Err(error) = self.drain_signal_flush_result().await {
+            if let Some(flush) = drain
+                && let Err(error) = self.drain_signal_flush_result(flush).await
+            {
                 return PendingCommitOutcome::Failed(error);
             }
             // Rows durable and Signal flushed: from here on a cancelled
@@ -2298,7 +2408,9 @@ impl Client {
             drop(deliveries);
             // No hook = at-most-once: the flush is the durable point, so a
             // failure restores the entries (guard still armed) for a retry.
-            if is_drain && let Err(error) = self.drain_signal_flush_result().await {
+            if let Some(flush) = drain
+                && let Err(error) = self.drain_signal_flush_result(flush).await
+            {
                 return PendingCommitOutcome::Failed(error);
             }
         }

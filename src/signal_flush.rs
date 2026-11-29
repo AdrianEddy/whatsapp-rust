@@ -33,9 +33,10 @@
 //! exponential backoff, so a backend outage cannot be reset to the base delay
 //! by concurrent traffic. Across a reconnect a stale worker and the new
 //! generation's worker can briefly coexist; the stale one stands down at its
-//! generation check. Actual backend writes are additionally serialized against
-//! teardown's cache settle by the `signal_flush_lifecycle` gate, so at most one
-//! flush is ever mid-write — see `Client::signal_flush_lifecycle`.
+//! generation check. Actual backend writes are additionally ordered against the
+//! teardown's install of the next connection's drain by the
+//! `signal_flush_lifecycle` gate, as every whole-cache flush is — see
+//! `Client::signal_flush_lifecycle` and `SignalFlushOrder`.
 
 use std::sync::atomic::Ordering;
 
@@ -163,19 +164,20 @@ impl Client {
                     };
                     // Take the lifecycle barrier for the flush, then re-check the
                     // generation under it. Teardown holds this same gate while it
-                    // settles the cache, so either we got here first (and flush
-                    // this generation's state before any settle) or teardown ran
-                    // and the generation moved (stand down). Without the gate the
-                    // bare generation check races: we could pass it, get preempted,
-                    // and resume the flush after teardown settled and the next
-                    // connection's drain dirtied the cache — persisting rowless
-                    // advances out of band.
+                    // installs the next connection's drain, so either we got here
+                    // first (and flush this generation's state before that drain
+                    // begins) or teardown ran and the generation moved (stand
+                    // down). Without the gate the bare generation check races: we
+                    // could pass it, get preempted, and resume the flush after the
+                    // next connection's drain dirtied the cache — persisting
+                    // rowless advances out of band. The flush keeps the gate while
+                    // it writes live, and lets it go for a drain's quiescence.
                     let flush_result = {
-                        let _gate = client.signal_flush_lifecycle.lock().await;
+                        let gate = client.signal_flush_lifecycle.lock().await;
                         if client.connection_generation.load(Ordering::Acquire) != generation {
                             return;
                         }
-                        client.coalesced_flush_attempt().await
+                        client.coalesced_flush_attempt(gate).await
                     };
                     match flush_result {
                         Ok(()) => {
@@ -233,9 +235,13 @@ impl Client {
             .detach();
     }
 
-    /// One flush attempt of the worker loop; tests inject failures via a
-    /// `cfg(test)` counter (same pattern as the commit batcher's `fail_flushes`).
-    async fn coalesced_flush_attempt(&self) -> Result<(), anyhow::Error> {
+    /// One flush attempt of the worker loop, under the flush gate `gate`;
+    /// tests inject failures via a `cfg(test)` counter (same pattern as the
+    /// commit batcher's `fail_flushes`).
+    async fn coalesced_flush_attempt(
+        &self,
+        gate: async_lock::MutexGuard<'_, ()>,
+    ) -> Result<(), anyhow::Error> {
         #[cfg(test)]
         {
             self.signal_flush_test_in_attempt
@@ -250,7 +256,7 @@ impl Client {
                 anyhow::bail!("injected coalesced-flush failure");
             }
         }
-        self.flush_signal_cache_batch_safe()
+        self.flush_signal_cache_batch_safe_gated(gate)
             .await
             .map_err(Into::into)
     }
@@ -267,6 +273,9 @@ impl Client {
         self.schedule_signal_flush(self.connection_generation.load(Ordering::Acquire));
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mc_tests;
 
 #[cfg(test)]
 mod tests {

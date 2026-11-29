@@ -32,7 +32,7 @@ mod lifecycle;
 pub(crate) mod member_index;
 mod messaging;
 mod node_io;
-pub(crate) use node_io::{MessagePermit, PermitSuspension};
+pub(crate) use node_io::{MessagePermit, MessageQuiescence, PermitSuspension};
 mod notification_scope;
 pub(crate) use notification_scope::NotificationScope;
 mod offline_admission;
@@ -2687,15 +2687,15 @@ pub struct Client {
     /// Single-flight state for the coalesced Signal-cache flush worker:
     /// `(connection_generation << 2) | RUNNING/DIRTY bits` (see `signal_flush.rs`).
     pub(crate) signal_flush_state: AtomicU64,
-    /// Barrier between a coalesced-flush worker's backend write and teardown's
-    /// Signal-cache settle. The generation-scoped atomic only orders
-    /// `signal_flush_state`, not the writes themselves: a worker that passed its
-    /// pre-flush generation check could still be mid-flush when teardown settles
-    /// the cache and the next connection's drain dirties it, persisting rowless
-    /// advances out of band. The worker holds this only across the flush (never
-    /// across sleep/backoff) and re-checks the generation under it; teardown
-    /// holds it around the settle. Lock order is always this-gate → processing
-    /// permit / sessions lock, so no inversion.
+    /// Barrier between every whole-cache Signal flush and the teardown's
+    /// install of the next connection's drain (its pool and the batcher's
+    /// re-arm). A flush that found the batcher live, or its quiescence's pool
+    /// current, could otherwise still be mid-write when that drain's decrypts
+    /// dirty the cache, persisting rowless advances out of band. Every flush
+    /// holds this across its write and checks its order under it
+    /// (`SignalFlushOrder`, which states the lock order: permits before this
+    /// gate, the cache's locks after it); the coalesced worker also re-checks
+    /// its generation under it, and never holds it across sleep or backoff.
     pub(crate) signal_flush_lifecycle: Mutex<()>,
     /// Serializes a drain's end against the teardown that retires it.
     ///

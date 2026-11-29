@@ -1155,6 +1155,8 @@ fn keepalive_future_stays_within_baseline_budget() {
     // 3016 before the drain permit pool; +24 for the quiescence acquire on the
     // reconnect path, which now holds a Vec of every drain permit instead of a
     // single guard. +8 for `reconnect_immediately()` waking a parked reconnect
-    // backoff after its teardown (#1903), which this loop awaits inline.
-    assert!(bytes <= 3048, "keepalive future grew to {bytes} bytes");
+    // backoff after its teardown (#1903), which this loop awaits inline. +32
+    // for that teardown's drain commit carrying the quiescence that orders its
+    // Signal flush, the quiescence naming its pool (WF32).
+    assert!(bytes <= 3080, "keepalive future grew to {bytes} bytes");
 }

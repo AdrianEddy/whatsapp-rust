@@ -10,16 +10,15 @@ use anyhow::Context as _;
 /// one permit proves nothing once the drain pool is wider than one.
 pub(crate) struct SignalMaintenance<'a> {
     client: &'a Client,
-    _permits: Vec<async_lock::SemaphoreGuardArc>,
+    quiescence: MessageQuiescence,
     connection_generation: u64,
-    semaphore_generation: u64,
 }
 
 impl SignalMaintenance<'_> {
     /// Retain admission's identity when a publisher releases its permit for
     /// host code, then enters maintenance again.
     pub(crate) fn generation(&self) -> (u64, u64) {
-        (self.connection_generation, self.semaphore_generation)
+        (self.connection_generation, self.quiescence.pool())
     }
 
     pub(crate) fn ensure_current(&self) -> Result<()> {
@@ -29,18 +28,27 @@ impl SignalMaintenance<'_> {
                     .client
                     .message_semaphore_generation
                     .load(Ordering::SeqCst)
-                    == self.semaphore_generation,
+                    == self.quiescence.pool(),
             "connection or processing permit changed during Signal maintenance"
         );
         Ok(())
     }
 
     // Keep the cache-flush polling body shared by recovery and notifications.
+    // The maintenance's quiescence orders the flush while its pool is the
+    // current one, which the flush gate decides (`Client::signal_flush_order`).
     #[inline(never)]
     pub(crate) fn flush(&self) -> wacore::runtime::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.ensure_current()?;
-            self.client.flush_signal_cache().await?;
+            let order = self
+                .client
+                .signal_flush_order(Some(&self.quiescence))
+                .await
+                .context("processing permit changed during Signal maintenance")?;
+            self.ensure_current()?;
+            self.client.write_signal_cache(&order).await?;
+            drop(order);
             self.ensure_current()
         })
     }
@@ -64,6 +72,36 @@ impl SignalMaintenance<'_> {
             self.flush().await
         })
     }
+}
+
+/// The right to write the whole Signal cache ([`Client::write_signal_cache`]):
+/// the flush gate (`Client::signal_flush_lifecycle`) is held, and under it no
+/// decrypt the offline drain's batch rule covers can be in flight beside the
+/// write: the batcher is live, or the current pool's quiescence takes a single
+/// permit (it covers none), or the holder has the whole quiescence of the
+/// current drain pool, under which it committed the drain batch first.
+///
+/// Every decrypt the offline drain's batch rule doesn't cover holds its own
+/// advances out of every flush until its plaintexts are journaled
+/// (`Client::drain_covers`, `message::live_receive`), so live, a whole-cache
+/// write needs no permit. A covered decrypt's advance relies on the rule
+/// itself, so it may be written only under its pool's quiescence after the
+/// batch commit. The teardown installs the next connection's drain pool and
+/// re-arms the batcher under the gate, so a flush that found the batcher live,
+/// or its quiescence's pool current, writes wholly before that drain begins,
+/// and one that comes after finds the drain and goes through its batch. A
+/// quiescence whose pool a teardown retired (its settle timed out on the
+/// holder) orders nothing.
+///
+/// Lock order: message permits (a stanza's permit, a quiescence), a client
+/// session lock and the account fence come before the gate; then
+/// `offline_terminal_lock`, then the cache's flush lock and its store locks.
+/// No holder of the gate waits for a permit, a session lock or a live
+/// receive's claim (a flush writes what a claimed address held before it), so
+/// a stanza may flush under its own permit, and the teardown takes the gate
+/// only after its settle's quiescence.
+pub(crate) struct SignalFlushOrder<'a> {
+    _gate: async_lock::MutexGuard<'a, ()>,
 }
 
 impl Client {
@@ -98,19 +136,17 @@ impl Client {
             self.ensure_signal_maintenance_context()?;
             let connection_generation = self.connection_generation.load(Ordering::Acquire);
             loop {
-                let (semaphore_generation, _) = self.read_message_semaphore();
-                let permits = self.acquire_message_quiescence().await;
+                let quiescence = self.acquire_message_quiescence().await;
                 anyhow::ensure!(
                     self.connection_generation.load(Ordering::Acquire) == connection_generation,
                     "connection changed while entering Signal maintenance"
                 );
-                if self.message_semaphore_generation.load(Ordering::SeqCst) != semaphore_generation
-                {
-                    drop(permits);
+                if self.message_semaphore_generation.load(Ordering::SeqCst) != quiescence.pool() {
+                    drop(quiescence);
                     continue;
                 }
                 anyhow::ensure!(
-                    self.commit_inbound_batch_quiesced(Some(connection_generation))
+                    self.commit_inbound_batch_quiesced(Some(connection_generation), &quiescence)
                         .await,
                     "pending inbound rows could not commit before Signal maintenance"
                 );
@@ -120,16 +156,14 @@ impl Client {
                 );
                 // Completing a deferred drain can widen the semaphore. Re-enter
                 // on the new instance before exposing a permit ownership proof.
-                if self.message_semaphore_generation.load(Ordering::SeqCst) != semaphore_generation
-                {
-                    drop(permits);
+                if self.message_semaphore_generation.load(Ordering::SeqCst) != quiescence.pool() {
+                    drop(quiescence);
                     continue;
                 }
                 return Ok(SignalMaintenance {
                     client: self.as_ref(),
-                    _permits: permits,
+                    quiescence,
                     connection_generation,
-                    semaphore_generation,
                 });
             }
         })
@@ -218,10 +252,58 @@ impl Client {
         self.flush_signal_cache_batch_safe().await
     }
 
-    /// Flush the in-memory signal cache to the database backend. Invoked by the
-    /// send path (synchronously, pre-wire), the receive-path coalescer, and the
-    /// drain/retry/teardown recovery paths — not unconditionally per message.
-    pub(crate) async fn flush_signal_cache(&self) -> Result<(), anyhow::Error> {
+    /// Take the flush gate and say whether, under it, the whole Signal cache
+    /// may be written by the holder of `quiescence` (or of none): the order
+    /// every whole-cache flush takes ([`SignalFlushOrder`]).
+    pub(crate) async fn signal_flush_order(
+        &self,
+        quiescence: Option<&MessageQuiescence>,
+    ) -> Option<SignalFlushOrder<'_>> {
+        self.signal_flush_order_gated(self.signal_flush_lifecycle.lock().await, quiescence)
+            .ok()
+    }
+
+    /// [`Self::signal_flush_order`] under a gate the caller already holds,
+    /// which it gets back when the flush isn't ordered.
+    pub(crate) fn signal_flush_order_gated<'a>(
+        &self,
+        gate: async_lock::MutexGuard<'a, ()>,
+        quiescence: Option<&MessageQuiescence>,
+    ) -> Result<SignalFlushOrder<'a>, async_lock::MutexGuard<'a, ()>> {
+        if self.no_covered_decrypt_beside(quiescence) {
+            Ok(SignalFlushOrder { _gate: gate })
+        } else {
+            Err(gate)
+        }
+    }
+
+    /// Whether no decrypt the offline drain's batch rule covers can be in
+    /// flight beside a holder of `quiescence`. The rule covers a decrypt only
+    /// while the batcher batches, under a permit of the current pool whose
+    /// quiescence takes every permit (`Client::drain_covers`), so there is
+    /// none when the batcher is live or the current pool's quiescence takes
+    /// one permit, and the whole quiescence of that pool excludes them all.
+    /// Read under the flush gate, which orders it against the teardown's
+    /// install of the next drain; the drain's end (`deactivate`, then the live
+    /// pool) only ever turns it true.
+    fn no_covered_decrypt_beside(&self, quiescence: Option<&MessageQuiescence>) -> bool {
+        if !self.inbound_commit_batch.is_active() {
+            return true;
+        }
+        let (generation, pool) = self.read_message_semaphore();
+        !pool.quiesces_every_permit
+            || quiescence.is_some_and(|quiescence| quiescence.pool() == generation)
+    }
+
+    /// Write the in-memory Signal cache to the database backend, every store
+    /// of it, under the order that makes that safe ([`SignalFlushOrder`]).
+    /// Invoked by the send path (synchronously, pre-wire), the receive-path
+    /// coalescer, and the drain/retry/teardown recovery paths — not
+    /// unconditionally per message.
+    pub(crate) async fn write_signal_cache(
+        &self,
+        _order: &SignalFlushOrder<'_>,
+    ) -> Result<(), anyhow::Error> {
         // Clone the backend before awaiting so a slow write cannot retain the
         // device guard and stall every concurrent Device write.
         let backend = self
@@ -235,13 +317,24 @@ impl Client {
             .context("Failed to flush signal cache")
     }
 
+    /// A fixture's whole-cache flush, ordered by the gate alone: the test or
+    /// benchmark decides that nothing it doesn't model is in flight.
+    #[cfg(any(test, feature = "bench-harness"))]
+    pub(crate) async fn flush_signal_cache(&self) -> Result<(), anyhow::Error> {
+        let order = SignalFlushOrder {
+            _gate: self.signal_flush_lifecycle.lock().await,
+        };
+        self.write_signal_cache(&order).await
+    }
+
     /// Signal-cache flush that is safe while the offline drain is active.
     ///
-    /// [`flush_signal_cache`](Self::flush_signal_cache) is safe only when the
-    /// caller holds the message processing permit or the batcher is known
-    /// inactive: it persists the WHOLE cache, including ratchet advances of
-    /// drain entries that may not have a durable buffered row yet. Everything
-    /// else must go through this `_batch_safe` variant.
+    /// A whole-cache write persists ratchet advances of drain entries that may
+    /// not have a durable buffered row yet, so it is safe only under the order
+    /// [`signal_flush_order`](Self::signal_flush_order) checks: no decrypt the
+    /// drain covers in flight (the batcher live, say), or the current drain
+    /// pool's quiescence held after a batch commit. Everything that holds
+    /// neither goes through this `_batch_safe` variant.
     ///
     /// During the drain, decrypted messages accumulate in the commit batcher
     /// with no durable buffered copy; flushing the cache from an unrelated
@@ -250,27 +343,56 @@ impl Client {
     /// turns each redelivery into an ackable duplicate — silent loss for hook
     /// consumers. So in drain mode this routes through the batcher: commit
     /// the pending entries (rows first) and flush under the processing
-    /// permit. Outside the drain it is exactly [`Self::flush_signal_cache`]:
-    /// every decrypt that isn't under a permit of the current drain pool holds
-    /// its own advances out of every flush until its plaintexts are journaled
-    /// (`Client::drain_covers`, `message::live_receive`), so a live flush
-    /// orders nothing against the stanzas in flight.
+    /// permit. Outside the drain it writes the cache under the flush gate,
+    /// re-checking under it that the batcher is still live
+    /// ([`Self::signal_flush_order`]): every decrypt that isn't under a permit
+    /// of the current drain pool holds its own advances out of every flush
+    /// until its plaintexts are journaled (`Client::drain_covers`,
+    /// `message::live_receive`), so a live flush orders nothing against the
+    /// stanzas in flight, and the gate orders it against the teardown that
+    /// re-arms the batcher for the next connection's drain.
     ///
-    /// Must NOT be called while holding the processing permit (it acquires
-    /// it); permit-holding paths commit via the batcher directly.
+    /// Must NOT be called while holding the processing permit (during the
+    /// drain it acquires it); permit-holding paths commit via the batcher
+    /// directly.
     pub(crate) async fn flush_signal_cache_batch_safe(&self) -> Result<(), SignalMaintenanceError> {
+        if !self.inbound_commit_batch.is_active() {
+            #[cfg(test)]
+            self.inbound_commit_batch.live_flush_pause().point().await;
+            let gate = self.signal_flush_lifecycle.lock().await;
+            return self.flush_signal_cache_batch_safe_gated(gate).await;
+        }
+        self.flush_signal_cache_through_the_drain().await
+    }
+
+    /// [`Self::flush_signal_cache_batch_safe`] for a caller holding the flush
+    /// gate: live, the write runs under it; draining, the gate is let go
+    /// before the drain's quiescence, which comes first in the lock order.
+    pub(crate) async fn flush_signal_cache_batch_safe_gated(
+        &self,
+        gate: async_lock::MutexGuard<'_, ()>,
+    ) -> Result<(), SignalMaintenanceError> {
+        match self.signal_flush_order_gated(gate, None) {
+            Ok(order) => self
+                .write_signal_cache(&order)
+                .await
+                .map_err(SignalMaintenanceError::Storage),
+            Err(gate) => {
+                drop(gate);
+                self.flush_signal_cache_through_the_drain().await
+            }
+        }
+    }
+
+    /// The drain's batch-safe flush: commit the pending entries (rows first)
+    /// and flush under the processing permit.
+    async fn flush_signal_cache_through_the_drain(&self) -> Result<(), SignalMaintenanceError> {
         // Under the permit the commit ALWAYS flushes the Signal cache (an empty
         // batch still flushes — see flush_inbound_commits_under_permit), so a
         // successful call is proof the out-of-band advance is persisted; no
         // stale is_active() re-check needed even if the drain finisher
         // deactivated while we waited for the permit.
-        let drain_active = self.inbound_commit_batch.is_active();
-        if drain_active && let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) {
-            return client
-                .flush_inbound_commits_under_permit_result(false, None, None)
-                .await
-                .map_err(SignalMaintenanceError::DrainCommitFailed);
-        } else if drain_active {
+        let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             // Drain active but no live client to route the permit-held flush
             // through (practically unreachable — the run loop holds a strong
             // Arc). Fail closed regardless of has_entries(): an empty drain can
@@ -279,10 +401,11 @@ impl Client {
             // batch-safe path exists to prevent. Leaving the cache unflushed
             // makes the server redeliver.
             return Err(SignalMaintenanceError::DrainShuttingDown);
-        }
-        self.flush_signal_cache()
+        };
+        client
+            .flush_inbound_commits_under_permit_result(false, None, None)
             .await
-            .map_err(SignalMaintenanceError::Storage)
+            .map_err(SignalMaintenanceError::DrainCommitFailed)
     }
 
     /// Pre-wire durability gate for the send path. Flushes synchronously only

@@ -1127,15 +1127,29 @@ impl Client {
             )
             .await;
         let migrated_sessions = standard.migrated != 0 || hosted.migrated != 0;
-        if (standard.has_state_changes()
+        if standard.has_state_changes()
             || hosted.has_state_changes()
             || self
                 .signal_cache
                 .has_pending_pairwise_writes_for_user(pn)
-                .await)
-            && let Err(error) = self.signal_cache.flush(backend.as_ref()).await
+                .await
         {
-            warn!("Failed to flush signal cache after migration: {error:?}");
+            // A whole-cache write, ordered like every other
+            // (`Client::signal_flush_order`). During the drain this holds no
+            // quiescence (the decrypt path migrates under its stanza's own
+            // permit), and the cache holds advances of other stanzas whose
+            // rows the batch hasn't committed: the drain's next batch flush
+            // writes the move after them.
+            match self.signal_flush_order(None).await {
+                Some(order) => {
+                    if let Err(error) = self.write_signal_cache(&order).await {
+                        warn!("Failed to flush signal cache after migration: {error:?}");
+                    }
+                }
+                None => {
+                    log::debug!("Signal session migration left to the drain's next batch flush")
+                }
+            }
         }
         migrated_sessions
     }

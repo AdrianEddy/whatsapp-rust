@@ -10354,14 +10354,14 @@ async fn quiescence_collectors_cannot_split_the_drain_pool() {
         std::task::Poll::Ready(guards) => guards,
         _ => panic!("first collector must own the complete pool"),
     };
-    assert_eq!(first_guards.len(), 2);
+    assert_eq!(first_guards.permits(), 2);
     assert!(futures::poll!(second.as_mut()).is_pending());
     drop(first_guards);
     let second_guards = match futures::poll!(second.as_mut()) {
         std::task::Poll::Ready(guards) => guards,
         _ => panic!("second collector must progress after the first releases"),
     };
-    assert_eq!(second_guards.len(), 2);
+    assert_eq!(second_guards.permits(), 2);
 }
 
 /// Cancelling a partial collector releases both its permit and coordination.
@@ -10375,7 +10375,7 @@ async fn cancelled_quiescence_releases_partial_hold() {
     drop(collector);
     drop(stanza);
     let guards = client.acquire_message_quiescence().await;
-    assert_eq!(guards.len(), 2);
+    assert_eq!(guards.permits(), 2);
 }
 
 #[tokio::test]
@@ -10390,7 +10390,7 @@ async fn quiescence_retries_after_pool_replacement_during_collection() {
     drop(stanza);
     let guards = collector.await;
     let (_, new_pool) = client.read_message_semaphore();
-    assert_eq!(guards.len(), new_pool.quiesce_permits);
+    assert_eq!(guards.permits(), new_pool.quiesce_permits);
     let old_first = old_pool.semaphore.try_acquire_arc().unwrap();
     let old_second = old_pool.semaphore.try_acquire_arc().unwrap();
     assert!(old_pool.semaphore.try_acquire_arc().is_none());
@@ -10406,20 +10406,14 @@ async fn stale_stanza_suspension_skips_work_on_the_replacement_pool() {
     let mut slot = Some(client.acquire_message_processing_permit().await);
     let other_stanza = client.acquire_message_processing_permit().await;
     let generation = client.connection_generation.load(Ordering::Acquire);
-    let ran = AtomicBool::new(false);
-    let mut suspended =
-        Box::pin(
-            client.with_stanza_permit_suspended(&mut slot, generation, async {
-                ran.store(true, Ordering::Release);
-                true
-            }),
-        );
+    let mut suspended = Box::pin(client.suspend_stanza_permit(&mut slot, generation));
     assert!(futures::poll!(suspended.as_mut()).is_pending());
     client.connection_generation.fetch_add(1, Ordering::AcqRel);
     client.swap_to_drain_semaphore();
     drop(other_stanza);
-    let (suspension, _) = suspended.await;
-    assert_eq!(suspension, PermitSuspension::Reconnected);
-    assert!(!ran.load(Ordering::Acquire));
+    assert!(
+        suspended.await.is_none(),
+        "no quiescence for work on the replacement pool"
+    );
     assert!(slot.is_none());
 }

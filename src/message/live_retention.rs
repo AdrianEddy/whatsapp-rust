@@ -33,6 +33,10 @@ pub(super) struct LiveRetention {
     pub(super) admitted_pause: super::commit_batch::TestPause,
     #[cfg(test)]
     pub(super) suspension_pause: super::commit_batch::TestPause,
+    #[cfg(test)]
+    pub(super) drain_flush_pause: super::commit_batch::TestPause,
+    #[cfg(test)]
+    pub(super) live_flush_pause: super::commit_batch::TestPause,
 }
 #[derive(Default)]
 struct Budget {

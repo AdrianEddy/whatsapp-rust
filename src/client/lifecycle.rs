@@ -2564,13 +2564,6 @@ impl Client {
         // the durable hook commit is what matters. Reached on every teardown
         // path, including the run loop's unexpected read-loop exit, which
         // never goes through shutdown().
-        //
-        // Hold the coalesced-flush barrier across the whole settle: a stale flush
-        // worker that already passed its generation check must not interleave a
-        // backend write between our commit and the next connection's drain, or it
-        // could persist that drain's rowless advances. The worker re-checks the
-        // generation (bumped above) once it gets the gate, so it stands down.
-        let flush_gate = self.signal_flush_lifecycle.lock().await;
         let mut signal_settle = if let Some(client) = self.self_weak.get().and_then(|w| w.upgrade())
         {
             client
@@ -2586,6 +2579,15 @@ impl Client {
             self.signal_cache.clear().await;
             DrainOutcome::Unobserved
         };
+        // The next connection's drain pool and the batcher's re-arm go under
+        // the flush gate, which every whole-cache flush takes and re-checks
+        // its mode under (`Client::signal_flush_order`): a flush that found
+        // the batcher live writes wholly before them, and one that comes after
+        // finds a drain whose quiescence it doesn't hold and goes through that
+        // drain's batch. Taken after the settle, whose quiescence comes first
+        // in the lock order (permits, then this gate), so a flush holding the
+        // quiescence the settle waits for can still take the gate and finish.
+        let flush_gate = self.signal_flush_lifecycle.lock().await;
         // Everything the drain-to-live transition also writes goes under the
         // lock the finisher publishes beneath, starting with the permit count:
         // whichever of the two wins the stamp, its writes land wholly before
@@ -2622,7 +2624,8 @@ impl Client {
                 signal_settle = DrainOutcome::Failed;
             }
         }
-        // Cache is settled and any dropped entries cleared; a worker may run again.
+        // The next drain's pool and batcher are in place, and any dropped
+        // entries' state cleared; a flush may run again.
         drop(flush_gate);
         self.offline_batch.reset();
         self.offline_sync_metrics

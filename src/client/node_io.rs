@@ -16,7 +16,7 @@ pub(crate) const MESSAGE_LIVE_PERMITS: usize = 64;
 /// state key when none has landed yet (`run_initial_app_state_sync`).
 pub(super) const KEY_SHARE_GRACE_SECS: u64 = 10;
 
-/// What `with_stanza_permit_suspended` reports back to the suspended stanza.
+/// What `resume_stanza_permit` reports back to the suspended stanza.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PermitSuspension {
     /// Same connection: the stanza may keep processing its remaining payloads.
@@ -36,6 +36,27 @@ pub(crate) struct MessagePermit {
     /// The pool's quiescence takes every permit (the drain pool), so a flush
     /// under it excludes this holder.
     exclusive: bool,
+}
+
+/// Every permit a pool's quiescence takes (all of the drain pool's, one of the
+/// live pool's) and the pool they are from, which decide whether a whole-cache
+/// Signal flush under it is ordered ([`Client::signal_flush_order`]).
+pub(crate) struct MessageQuiescence {
+    _permits: Vec<async_lock::SemaphoreGuardArc>,
+    /// The `message_semaphore_generation` that installed the pool.
+    pool: u64,
+}
+
+impl MessageQuiescence {
+    /// The `message_semaphore_generation` of the pool it quiesces.
+    pub(crate) fn pool(&self) -> u64 {
+        self.pool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn permits(&self) -> usize {
+        self._permits.len()
+    }
 }
 
 /// Non-error exits of [`Client::read_messages_loop`] — `ServerRecycle` keeps the
@@ -330,7 +351,7 @@ impl Client {
     /// pool. A pool-local mutex serializes collectors so they cannot retain
     /// disjoint subsets forever. A generation swap mid-acquire drops the
     /// partial hold and retries on the new pool.
-    pub(crate) async fn acquire_message_quiescence(&self) -> Vec<async_lock::SemaphoreGuardArc> {
+    pub(crate) async fn acquire_message_quiescence(&self) -> MessageQuiescence {
         loop {
             let (generation, pool) = self.read_message_semaphore();
             // Fairness of individual acquires cannot prevent two collectors
@@ -341,7 +362,10 @@ impl Client {
                 permits.push(self.acquire_arc_with_warn(&pool.semaphore).await);
             }
             if generation == self.message_semaphore_generation.load(Ordering::SeqCst) {
-                return permits;
+                return MessageQuiescence {
+                    _permits: permits,
+                    pool: generation,
+                };
             }
             // Generation changed mid-acquire: drop the stale guards and retry
             // with the new pool.
@@ -349,45 +373,78 @@ impl Client {
         }
     }
 
-    /// Run `work` under the full drain quiescence from inside a stanza worker.
-    /// The worker's own permit is released first — holding it while waiting
-    /// for the rest would deadlock against every other stanza doing the same —
-    /// then all permits are taken, `work` runs, and one permit is reacquired
-    /// for the caller. The stanza's already-enqueued batch entries are safe to
-    /// expose this way: they ride the batch being flushed, so the release
-    /// cannot surface an uncommitted ratchet advance. What the stanza decrypts
-    /// after it is covered by the drain only as the permit it comes back with
-    /// is ([`Self::drain_covers`]): the drain can end while it is suspended.
+    /// Take the current pool's full quiescence from inside a stanza worker,
+    /// for work that commits the drain batch and flushes after it (the
+    /// quiescence orders that flush, [`Self::signal_flush_order`]); give it
+    /// back with [`Self::resume_stanza_permit`]. The worker's own permit is
+    /// released first — holding it while waiting for the rest would deadlock
+    /// against every other stanza doing the same. The stanza's
+    /// already-enqueued batch entries are safe to expose this way: they ride
+    /// the batch being flushed, so the release cannot surface an uncommitted
+    /// ratchet advance. What the stanza decrypts after it is covered by the
+    /// drain only as the permit it comes back with is ([`Self::drain_covers`]):
+    /// the drain can end while it is suspended.
+    ///
+    /// `None` when the connection was replaced while it waited: the caller
+    /// must abandon its remaining payloads unacked so the server redelivers
+    /// them.
+    pub(crate) async fn suspend_stanza_permit(
+        &self,
+        slot: &mut Option<MessagePermit>,
+        lane_generation: u64,
+    ) -> Option<MessageQuiescence> {
+        drop(slot.take());
+        let quiescence = self.acquire_message_quiescence().await;
+        (self.connection_generation.load(Ordering::Acquire) == lane_generation)
+            .then_some(quiescence)
+    }
+
+    /// Give back what [`Self::suspend_stanza_permit`] took and reacquire one
+    /// permit for the stanza.
     ///
     /// Returns [`PermitSuspension::Reconnected`] when the connection was
     /// replaced while suspended: the caller must abandon its remaining
     /// payloads unacked so the server redelivers them.
-    pub(crate) async fn with_stanza_permit_suspended(
+    pub(crate) async fn resume_stanza_permit(
         &self,
         slot: &mut Option<MessagePermit>,
+        quiescence: MessageQuiescence,
         lane_generation: u64,
-        work: impl Future<Output = bool>,
-    ) -> (PermitSuspension, bool) {
-        drop(slot.take());
-        let quiescence = self.acquire_message_quiescence().await;
-        if self.connection_generation.load(Ordering::Acquire) != lane_generation {
-            return (PermitSuspension::Reconnected, false);
-        }
-        let result = work.await;
+    ) -> PermitSuspension {
         drop(quiescence);
         if self.connection_generation.load(Ordering::Acquire) != lane_generation {
-            return (PermitSuspension::Reconnected, result);
+            return PermitSuspension::Reconnected;
         }
         // Holding no permit: a drain's end can run here.
         #[cfg(test)]
         self.inbound_commit_batch.suspension_pause().point().await;
         *slot = Some(self.acquire_message_processing_permit().await);
-        let suspension = if self.connection_generation.load(Ordering::Acquire) == lane_generation {
+        if self.connection_generation.load(Ordering::Acquire) == lane_generation {
             PermitSuspension::Resumed
         } else {
             PermitSuspension::Reconnected
+        }
+    }
+
+    /// Commit the drain batch under the full quiescence from inside a stanza
+    /// worker ([`Self::suspend_stanza_permit`]), and come back with a permit:
+    /// whether the connection was kept, and whether the commit was durable.
+    pub(crate) async fn commit_inbound_batch_with_permit_suspended(
+        self: &Arc<Self>,
+        slot: &mut Option<MessagePermit>,
+        lane_generation: u64,
+    ) -> (PermitSuspension, bool) {
+        let Some(quiescence) = self.suspend_stanza_permit(slot, lane_generation).await else {
+            return (PermitSuspension::Reconnected, false);
         };
-        (suspension, result)
+        let durable = self
+            .commit_inbound_batch_quiesced(Some(lane_generation), &quiescence)
+            .await;
+        (
+            self.resume_stanza_permit(slot, quiescence, lane_generation)
+                .await,
+            durable,
+        )
     }
 
     /// Read until the connection ends, reporting how it ended.
