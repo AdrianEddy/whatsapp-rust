@@ -6,6 +6,7 @@ pub mod keys;
 pub mod lthash;
 pub mod patch_decode;
 pub mod processor;
+pub mod registry;
 pub mod schemas;
 pub mod schemas_unlisted;
 

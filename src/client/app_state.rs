@@ -4286,7 +4286,7 @@ fn render_command(command: &str, outcome: AppStateDispatchOutcome) -> String {
         && !crate::appstate_known_verbs::is_known_wire_name(command)
         && command != "pin"
         && command != "mark_chat_as_read"
-        && command != wacore::appstate::schemas_unlisted::LABEL_MESSAGE.name
+        && wacore::appstate::schemas_unlisted::by_wire_name(command).is_none()
     {
         return format!("unknown={}", fingerprint_id(command));
     }

@@ -1995,3 +1995,5 @@ async fn app_state_recovery_refused_by_the_store_converges_by_a_sync() {
 mod conflicts;
 #[path = "mc_tests/skipped.rs"]
 mod skipped;
+#[path = "mc_tests/verbs.rs"]
+mod verbs;

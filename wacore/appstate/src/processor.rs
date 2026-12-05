@@ -45,10 +45,10 @@ impl<'a> CommandSummary<'a> {
     }
 }
 
-/// Declared protocol verbs: every `is_known_wire_name` entry, unlisted
-/// `label_message`, legacy `pin`/`mark_chat_as_read` aliases.
+/// Declared protocol verbs: every `is_known_wire_name` entry, the unlisted
+/// schemas' names, legacy `pin`/`mark_chat_as_read` aliases.
 fn is_known_app_state_command(command: &str) -> bool {
-    command == crate::schemas_unlisted::LABEL_MESSAGE.name
+    crate::schemas_unlisted::by_wire_name(command).is_some()
         || matches!(command, "pin" | "mark_chat_as_read")
         || crate::schemas::is_known_wire_name(command)
 }
@@ -2944,3 +2944,6 @@ mod tests {
         assert!(bounded.chars().count() <= 48 + 1);
     }
 }
+
+#[cfg(test)]
+mod mc_tests;
