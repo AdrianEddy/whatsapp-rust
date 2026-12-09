@@ -541,6 +541,7 @@ impl Client {
             history_sync_admission,
             connect_admission,
             offline_drain_permits,
+            page_query,
         } = extensions;
         let offline_drain_permits = resolve_offline_drain_permits(offline_drain_permits);
         let mut unique_id_bytes = [0u8; 2];
@@ -823,6 +824,7 @@ impl Client {
             synchronous_ack: false,
             http_client,
             override_version,
+            page_query,
             app_version_fallback: std::sync::Mutex::new(None),
             skip_history_sync: AtomicBool::new(false),
             ab_props_fetch: AtomicBool::new(true),
@@ -1659,6 +1661,7 @@ impl Client {
                 &self.persistence_manager,
                 &self.http_client,
                 self.override_version,
+                self.page_query.as_deref(),
                 &self.runtime,
             )
             .await

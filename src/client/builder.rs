@@ -153,6 +153,13 @@ pub enum ClientBuilderError {
 pub struct ClientOptions {
     /// `None` keeps the client's automatic version selection.
     pub override_version: Option<(u32, u32, u32)>,
+    /// The query of the page the client presents as, without its `?`: the
+    /// page registers its service worker with it, so the version fetch asks
+    /// for `sw.js` with it too. WhatsApp for Windows' page carries one
+    /// (`windows=1&osBuild=…`), WhatsApp Web's in a browser none. `None`, or an
+    /// empty query, fetches the bare `sw.js`. Written as it goes on the wire,
+    /// already percent-encoded; see [`ClientBuilder::with_page_query`].
+    pub page_query: Option<String>,
     /// Cache TTLs, capacities, resource pools and optional shared cache stores.
     pub cache_config: CacheConfig,
     /// Acknowledge history-sync notifications without processing their payloads.
@@ -187,6 +194,7 @@ impl Default for ClientOptions {
     fn default() -> Self {
         Self {
             override_version: None,
+            page_query: None,
             cache_config: CacheConfig::default(),
             skip_history_sync: false,
             ab_props_fetch: true,
@@ -372,6 +380,16 @@ impl ClientBuilder {
     /// Override automatic WhatsApp version selection.
     pub fn with_version_override(mut self, version: (u32, u32, u32)) -> Self {
         self.options.override_version = Some(version);
+        self
+    }
+
+    /// The query of the page the client presents as ([`ClientOptions::page_query`]),
+    /// without its `?`: the version fetch asks for WhatsApp Web's service worker with
+    /// it, `sw.js?<query>`, as a page with a query registers its worker
+    /// (WhatsApp for Windows' launch URL, `/?windows=1&osBuild=…`). Fixed at build
+    /// time; the wasm build's source, another site's script, takes none.
+    pub fn with_page_query(mut self, query: impl Into<String>) -> Self {
+        self.options.page_query = Some(query.into());
         self
     }
 
@@ -929,6 +947,10 @@ impl ClientBuilder {
                     .additional_static_media_hosts
                     .into_boxed_slice(),
                 offline_drain_permits: options.offline_drain_permits,
+                page_query: options
+                    .page_query
+                    .filter(|query| !query.is_empty())
+                    .map(String::into_boxed_str),
                 ..self
                     .extensions
                     .map(|extensions| *extensions)
@@ -1237,6 +1259,7 @@ pub(super) struct ClientExtensions {
     pub(super) history_sync_admission: Option<Arc<dyn HistorySyncAdmission>>,
     pub(super) connect_admission: Option<Arc<dyn ConnectAdmission>>,
     pub(super) offline_drain_permits: usize,
+    pub(super) page_query: Option<Box<str>>,
 }
 
 impl ClientAssembly {

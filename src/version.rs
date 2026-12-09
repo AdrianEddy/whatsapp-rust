@@ -11,6 +11,9 @@ pub use wacore::version::{WA_WEB_VERSION, WA_WEB_VERSION_STR, parse_meta_sdk_js,
 /// Where the client revision is read from on one target.
 struct VersionSource {
     url: &'static str,
+    /// Whether the request carries the query of the page the client presents
+    /// as (`ClientOptions::page_query`), as the page's own fetch of it would.
+    page_query: bool,
     headers: &'static [(&'static str, &'static str)],
     parse: fn(&str) -> Option<(u32, u32, u32)>,
     /// The field the parser looks for, so a parse failure can name it.
@@ -32,6 +35,9 @@ struct VersionSource {
 #[allow(dead_code)]
 const SW_SOURCE: VersionSource = VersionSource {
     url: "https://web.whatsapp.com/sw.js",
+    // The page registers its worker with its own query: WhatsApp for Windows'
+    // launch URL, `/?windows=1&osBuild=…`, registers `/sw.js?windows=1&…`.
+    page_query: true,
     // `Connection: close` because this fetch runs at most once a day per
     // device: a pooled idle TLS connection would be retained for the rest of
     // the session and buys nothing back before it is purged.
@@ -61,6 +67,8 @@ const SW_SOURCE: VersionSource = VersionSource {
 #[allow(dead_code)]
 const SDK_SOURCE: VersionSource = VersionSource {
     url: "https://connect.facebook.net/en_US/sdk.js",
+    // Another site's script, which no page's query reaches.
+    page_query: false,
     headers: &[],
     parse: parse_meta_sdk_js,
     field: "JSSDKRuntimeConfig.revision",
@@ -85,11 +93,33 @@ const fn version_source() -> VersionSource {
     }
 }
 
+/// The URL `source` is requested at for a client whose page carries
+/// `page_query`: with the query where the source takes the page's (an empty
+/// one is none), else its own.
+fn source_url(source: &VersionSource, page_query: Option<&str>) -> String {
+    match page_query.filter(|query| source.page_query && !query.is_empty()) {
+        Some(query) => format!("{}?{query}", source.url),
+        None => source.url.to_owned(),
+    }
+}
+
+/// The latest version, from this target's source as a page without a query
+/// would request it.
 pub async fn fetch_latest_app_version(
     http_client: &Arc<dyn HttpClient>,
 ) -> Result<(u32, u32, u32)> {
+    fetch_app_version(http_client, None).await
+}
+
+/// The latest version, from this target's source as the page the client
+/// presents as, whose query is `page_query`, would request it. Its errors name
+/// the source by its own URL: the query is the page's, not the source's.
+pub(crate) async fn fetch_app_version(
+    http_client: &Arc<dyn HttpClient>,
+    page_query: Option<&str>,
+) -> Result<(u32, u32, u32)> {
     let source = version_source();
-    let mut request = HttpRequest::get(source.url);
+    let mut request = HttpRequest::get(source_url(&source, page_query));
     for (key, value) in source.headers {
         request = request.with_header(*key, *value);
     }
@@ -201,19 +231,31 @@ pub async fn resolve_and_update_version(
     http_client: &Arc<dyn HttpClient>,
     override_version: Option<(u32, u32, u32)>,
 ) -> Result<Option<AppVersionFallback>> {
-    resolve_version_with_runtime(persistence_manager, http_client, override_version, None).await
+    resolve_version_with_runtime(
+        persistence_manager,
+        http_client,
+        override_version,
+        None,
+        None,
+    )
+    .await
 }
 
+/// [`resolve_and_update_version`] for a client on `runtime` whose page carries
+/// `page_query` (`ClientOptions::page_query`), which a fetch requests the
+/// source with.
 pub(crate) async fn resolve_and_update_version_on(
     persistence_manager: &Arc<PersistenceManager>,
     http_client: &Arc<dyn HttpClient>,
     override_version: Option<(u32, u32, u32)>,
+    page_query: Option<&str>,
     runtime: &Arc<dyn wacore::runtime::Runtime>,
 ) -> Result<Option<AppVersionFallback>> {
     resolve_version_with_runtime(
         persistence_manager,
         http_client,
         override_version,
+        page_query,
         Some(runtime),
     )
     .await
@@ -238,6 +280,7 @@ async fn resolve_version_with_runtime(
     persistence_manager: &Arc<PersistenceManager>,
     http_client: &Arc<dyn HttpClient>,
     override_version: Option<(u32, u32, u32)>,
+    page_query: Option<&str>,
     runtime: Option<&Arc<dyn wacore::runtime::Runtime>>,
 ) -> Result<Option<AppVersionFallback>> {
     if let Some((p, s, t)) = override_version {
@@ -271,7 +314,7 @@ async fn resolve_version_with_runtime(
         // and drops the chain, so the `HttpStatusError` the fetch attached
         // would never reach a caller holding a `ConnectError::Version`. The
         // message is the same either way; only the recoverability differs.
-        let fetched = fetch_latest_app_version(http_client)
+        let fetched = fetch_app_version(http_client, page_query)
             .await
             .context("Failed to fetch latest WhatsApp version");
 

@@ -2,6 +2,10 @@
 //! caller typed, through the connect they are for. A source that never answered
 //! carries the HTTP client's own error; one that answered without the version
 //! carries [`VersionShapeError`], and neither passes for the other.
+//!
+//! WF35: the fetch asks for the service worker with the query of the page the
+//! client presents as (`ClientBuilder::with_page_query`), as the page registers
+//! it, and for the bare `sw.js` without one.
 
 use super::*;
 use crate::client::{Client, ConnectError};
@@ -33,25 +37,56 @@ impl HttpClient for Source {
     }
 }
 
+/// A source that keeps the URL of every request it is asked.
+struct Recording {
+    source: Source,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl HttpClient for Recording {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse> {
+        self.asked.lock().unwrap().push(request.url.clone());
+        self.source.execute(request).await
+    }
+}
+
 /// How a client's first connect fails over `source`.
 async fn connect(source: Source) -> ConnectError {
+    connect_as(source, None).await.0
+}
+
+/// How the first connect of a client whose page carries `page_query` fails
+/// over `source`, and the URLs it asked the source for.
+async fn connect_as(source: Source, page_query: Option<&str>) -> (ConnectError, Vec<String>) {
     let persistence = PersistenceManager::new(Arc::new(InMemoryBackend::new()))
         .await
         .expect("persistence manager should initialize");
-    let client = Client::builder()
+    let http = Arc::new(Recording {
+        source,
+        asked: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut builder = Client::builder()
         .with_runtime(crate::runtime_impl::TokioRuntime)
         .with_persistence_manager(Arc::new(persistence))
         .with_transport_factory(MockTransportFactory::new())
-        .with_http_client(source)
+        .with_http_client_arc(http.clone());
+    if let Some(query) = page_query {
+        builder = builder.with_page_query(query);
+    }
+    let client = builder
         .build()
         .await
         .expect("test client should build")
         .into_client();
-    match client.connect().await {
+    let error = match client.connect().await {
         Err(error @ ConnectError::Version(_)) => error,
         Err(other) => panic!("expected a version failure, got {other:?}"),
         Ok(_) => panic!("a connect without a version must fail"),
-    }
+    };
+    let asked = std::mem::take(&mut *http.asked.lock().unwrap());
+    (error, asked)
 }
 
 fn shape(error: &ConnectError) -> Option<&VersionShapeError> {
@@ -114,4 +149,46 @@ async fn a_source_with_the_version_is_no_failure() {
         .await
         .expect("the version is there");
     assert_eq!(version.2, 12345);
+}
+
+/// WF35: a client whose page carries a query (WhatsApp for Windows' launch URL)
+/// asks for the service worker with it, as the page registers it; one without,
+/// or with an empty one, asks for the bare `sw.js`. A failure still names the
+/// source by its own URL.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn the_version_fetch_carries_the_page_query() {
+    const QUERY: &str = "windows=1&osBuild=26300&windowsBuild=264701";
+    for (query, url) in [
+        (Some(QUERY), format!("{}?{QUERY}", SW_SOURCE.url)),
+        (Some(""), SW_SOURCE.url.to_owned()),
+        (None, SW_SOURCE.url.to_owned()),
+    ] {
+        let (error, asked) = connect_as(Source::Unreachable, query).await;
+        assert_eq!(asked, [url], "{query:?}");
+        let ConnectError::Version(fetch) = &error else {
+            unreachable!("checked by `connect_as`")
+        };
+        assert_eq!(
+            format!("{fetch:#}"),
+            format!(
+                "Failed to fetch latest WhatsApp version: HTTP request to {} failed: dial: {NoAddress}",
+                SW_SOURCE.url
+            ),
+            "{query:?}"
+        );
+    }
+}
+
+/// Only the service worker takes the page's query: the wasm build's source is
+/// another site's script, which no page's query reaches.
+#[test]
+fn only_the_service_worker_takes_the_page_query() {
+    assert_eq!(
+        source_url(&SW_SOURCE, Some("windows=1")),
+        "https://web.whatsapp.com/sw.js?windows=1"
+    );
+    assert_eq!(source_url(&SW_SOURCE, Some("")), SW_SOURCE.url);
+    assert_eq!(source_url(&SW_SOURCE, None), SW_SOURCE.url);
+    assert_eq!(source_url(&SDK_SOURCE, Some("windows=1")), SDK_SOURCE.url);
 }

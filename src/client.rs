@@ -2650,6 +2650,10 @@ pub struct Client {
     /// Version override for testing or manual specification
     pub(crate) override_version: Option<(u32, u32, u32)>,
 
+    /// The query of the page the client presents as, which the version fetch
+    /// asks for `sw.js` with (`ClientOptions::page_query`); never empty.
+    pub(crate) page_query: Option<Box<str>>,
+
     /// The fallback the latest connect attempt settled for, reported on
     /// [`Event::Connected`]. Rewritten by every attempt, so a reconnect that
     /// reaches the source clears what a blocked one recorded.
