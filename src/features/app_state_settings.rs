@@ -141,6 +141,23 @@ impl<'a> AppStateSettings<'a> {
             .send_app_state_action(&schemas::DISABLE_LINK_PREVIEWS, &[], &value)
             .await
     }
+
+    /// Set "Keep chats archived" for this account and its linked devices.
+    ///
+    /// This changes how new messages affect archived chats. Existing chats
+    /// stay where they are. The incoming
+    /// [`UnarchiveChatsSettingUpdate`] reports the inverse flag.
+    pub async fn set_keep_chats_archived(&self, keep: bool) -> Result<(), AppStateError> {
+        let mut value = wa::SyncActionValue::default();
+        value
+            .unarchive_chats_setting
+            .get_or_insert_default()
+            .unarchive_chats = Some(!keep);
+        value.timestamp = Some(self.client.runtime.wall_time_millis());
+        self.client
+            .send_app_state_action(&schemas::UNARCHIVE_CHATS_SETTING, &[], &value)
+            .await
+    }
 }
 
 impl Client {
@@ -148,6 +165,10 @@ impl Client {
         AppStateSettings::new(self)
     }
 }
+
+// WF6: the keep-archived-chats setter (a backport of upstream 57fef18b).
+#[cfg(test)]
+mod mc_tests;
 
 #[cfg(test)]
 mod tests {
