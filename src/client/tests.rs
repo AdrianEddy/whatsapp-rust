@@ -3833,6 +3833,8 @@ fn client_size_pins_runtime_cache_config_saving() {
     // The app-state durability hook is fixed at assembly, so it has no cell:
     // one optional shared pointer, counted from its representation.
     expected += size_of::<Option<Arc<dyn crate::AppStateDurabilityHook>>>();
+    // The call durability hook is fixed at assembly too (WF8).
+    expected += size_of::<Option<Arc<dyn crate::CallDurabilityHook>>>();
     // And so is the query of the page the client presents as (WF35's
     // `page_query`, which its commit left uncounted).
     expected += size_of::<Option<Box<str>>>();

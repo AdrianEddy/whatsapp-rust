@@ -2534,6 +2534,10 @@ pub struct Client {
     /// assembly; the app-state processor takes it when it is first built.
     pub(crate) app_state_durability_hook: Option<Arc<dyn crate::AppStateDurabilityHook>>,
 
+    /// Optional host commit of each `<call>` stanza before its `<ack>`, fixed
+    /// during assembly; the call handler takes it per stanza.
+    pub(crate) call_durability_hook: Option<Arc<dyn crate::CallDurabilityHook>>,
+
     /// Optional host commit before a connection's offline backlog is asked for
     /// or handled, fixed during assembly; each read loop takes it once.
     pub(crate) offline_admission_hook: Option<Arc<dyn crate::OfflineAdmissionHook>>,

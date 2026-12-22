@@ -10,6 +10,7 @@ use crate::store::error::StoreError;
 use crate::store::persistence_manager::PersistenceManager;
 use crate::store::traits::Backend;
 use crate::types::app_state_durability::AppStateDurabilityHook;
+use crate::types::call_durability::CallDurabilityHook;
 use crate::types::connect_admission::ConnectAdmission;
 use crate::types::durability_hook::{HistorySyncCaptureHook, InboundDurabilityHook};
 use crate::types::enc_handler::EncHandler;
@@ -1330,6 +1331,24 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         hook: Arc<dyn AppStateDurabilityHook>,
     ) -> Self {
         self.client_builder = self.client_builder.with_app_state_durability_hook_arc(hook);
+        self
+    }
+
+    /// Commit what the host records of each `<call>` stanza before its
+    /// `<ack>`. See [`CallDurabilityHook`] for which stanzas, the order and
+    /// what a refusal withholds.
+    pub fn with_call_durability_hook<Ch>(mut self, hook: Ch) -> Self
+    where
+        Ch: CallDurabilityHook + 'static,
+    {
+        self.client_builder = self.client_builder.with_call_durability_hook(hook);
+        self
+    }
+
+    /// Register an already-shared call durability hook. The last registration
+    /// wins.
+    pub fn with_call_durability_hook_arc(mut self, hook: Arc<dyn CallDurabilityHook>) -> Self {
+        self.client_builder = self.client_builder.with_call_durability_hook_arc(hook);
         self
     }
 

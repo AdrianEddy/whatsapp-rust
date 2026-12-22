@@ -49,6 +49,13 @@ use wacore::stanza::wire_tags::StanzaTag;
 
 #[cfg(test)]
 mod identity_tests;
+// WF8: the call durability hook before the generic ACK.
+#[cfg(test)]
+mod mc_tests;
+// WF8 with the call registry. Gated here, in the file the feature owns, so
+// the test file itself never names it.
+#[cfg(all(test, feature = "voip-control"))]
+mod mc_voip_tests;
 pub(crate) mod pending_offers;
 
 /// Router sends the generic `<ack>` via `should_ack`; this handler parses,
@@ -69,11 +76,51 @@ impl StanzaHandler for CallHandler {
         tracing::instrument(name = "wa.recv.call", level = "debug", skip_all)
     )]
     /// Parses call signaling, authenticates control updates, and publishes current-call events.
+    ///
+    /// With a [`CallDurabilityHook`](crate::CallDurabilityHook) installed, a call the handler
+    /// accepted and left to the router's generic ACK is then put to the hook, and the ACK
+    /// withheld on its `Err`.
     async fn handle(
         &self,
         client: Arc<Client>,
         node: Arc<OwnedNodeRef>,
         cancelled: &mut bool,
+    ) -> bool {
+        let Some(hook) = client.call_durability_hook.clone() else {
+            return self.process(client, node, cancelled, None).await;
+        };
+        let mut parsed = None;
+        let handled = self
+            .process(client, node, cancelled, Some(&mut parsed))
+            .await;
+        // A stanza the handler acknowledged itself, or left unacknowledged on
+        // purpose, has no generic ACK for the hook to gate.
+        if let Some(call) = parsed
+            && !*cancelled
+            && let Err(error) = hook.on_call(&call).await
+        {
+            warn!(
+                "call: the durability hook refused {} for {}; leaving it unacknowledged: {error:#}",
+                call.action.wire_tag(),
+                call.action.call_id()
+            );
+            *cancelled = true;
+        }
+        handled
+    }
+}
+
+impl CallHandler {
+    /// The handling itself. `parsed`, when given, receives a copy of the call
+    /// for the durability hook once the stanza is past the gates that discard
+    /// it as forged or stale, unless it is already answered with an
+    /// acknowledgement of its own (`cancelled`).
+    async fn process(
+        &self,
+        client: Arc<Client>,
+        node: Arc<OwnedNodeRef>,
+        cancelled: &mut bool,
+        parsed: Option<&mut Option<IncomingCall>>,
     ) -> bool {
         let nr = node.get();
         let typed_control_type = nr
@@ -116,6 +163,11 @@ impl StanzaHandler for CallHandler {
                             alias,
                         } => (answer, alias),
                         crate::voip::direct_ingress::AnswerAuthorization::Observe => {
+                            // An accept for no call the registry runs: published
+                            // unmanaged, so the hook sees it as the bus does.
+                            if !*cancelled && let Some(parsed) = parsed {
+                                *parsed = Some(call.clone());
+                            }
                             client
                                 .core
                                 .event_bus
@@ -216,6 +268,13 @@ impl StanzaHandler for CallHandler {
                         call.action.call_id()
                     );
                     return true;
+                }
+                // Past the last gate that discards the stanza as forged or stale:
+                // the client acts on the call from here, so this is what the
+                // durability hook commits (with `voip-control`, its sender already
+                // canonicalised to the call's session identity).
+                if !*cancelled && let Some(parsed) = parsed {
+                    *parsed = Some(call.clone());
                 }
                 // Diagnostic: every recognized <call> action we receive (offer/accept/reject/
                 // terminate/transport/relaylatency...). Lets us see whether the caller actually gets a
