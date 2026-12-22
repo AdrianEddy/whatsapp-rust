@@ -17,8 +17,8 @@ use thiserror::Error;
 use wacore::iq::groups::{
     CommunityCreateIq, CommunityParticipatingIq, CommunityParticipatingOverviewIq,
     DeleteCommunityIq, GetLinkedGroupsParticipantsIq, GroupCreateOptions, GroupDescription,
-    GroupSubject, JoinGroupResult, JoinLinkedGroupIq, LinkSubgroup, LinkSubgroupsIq,
-    QueryLinkedGroupIq, UnlinkSubgroupsIq,
+    GroupSubject, JoinGroupResult, JoinLinkedGroupIq, LeaveCommunityIq, LinkSubgroup,
+    LinkSubgroupsIq, QueryLinkedGroupIq, UnlinkSubgroupsIq,
 };
 use wacore::iq::mex_operations::{fetch_all_subgroups, query_subgroup_participant_count};
 use wacore_binary::Jid;
@@ -337,6 +337,29 @@ impl<'a> Community<'a> {
         self.client
             .execute(DeleteCommunityIq::new(community_jid))
             .await?;
+        Ok(())
+    }
+
+    /// Leave a community, named by its parent group's JID.
+    ///
+    /// Sends the `w:g2` leave IQ with a `community` child, as Baileys'
+    /// `communityLeave` does ([`LeaveCommunityIq`]). On success the
+    /// community's cached metadata is invalidated, as
+    /// [`crate::features::groups::Groups::leave`] does for a group. Its linked
+    /// groups' entries are left to their own `w:gp2` remove notifications, as
+    /// [`crate::features::groups::Groups::remove_participants_including_linked_groups`]
+    /// leaves them: the response names no subgroups, and the send cache keeps
+    /// no hierarchy.
+    pub async fn leave(&self, community_jid: impl Into<Jid>) -> Result<(), CommunityError> {
+        let community_jid = &community_jid.into();
+        self.client
+            .execute(LeaveCommunityIq::new(community_jid))
+            .await?;
+        self.client
+            .lock_group_metadata(community_jid)
+            .await
+            .invalidate()
+            .await;
         Ok(())
     }
 
@@ -725,6 +748,10 @@ impl Client {
         Community::new(self)
     }
 }
+
+// WF7: leaving a community.
+#[cfg(test)]
+mod mc_tests;
 
 #[cfg(test)]
 mod tests {

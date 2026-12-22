@@ -2271,6 +2271,49 @@ impl IqSpec for LeaveGroupIq {
     }
 }
 
+/// IQ specification for leaving a community, named by its parent group.
+///
+/// Wire format, as Baileys' `communityLeave` sends it (`LeaveGroupIq` with a
+/// `community` child in place of the `group` one):
+/// ```xml
+/// <iq type="set" xmlns="w:g2" to="g.us">
+///   <leave><community id="{community_jid}"/></leave>
+/// </iq>
+/// ```
+#[derive(Debug, Clone)]
+pub struct LeaveCommunityIq {
+    pub community_jid: Jid,
+}
+
+impl LeaveCommunityIq {
+    pub fn new(community_jid: &Jid) -> Self {
+        Self {
+            community_jid: community_jid.clone(),
+        }
+    }
+}
+
+impl IqSpec for LeaveCommunityIq {
+    type Response = ();
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        let community_node = NodeBuilder::new("community")
+            .attr("id", &self.community_jid)
+            .build();
+        let leave_node = NodeBuilder::new("leave").children([community_node]).build();
+
+        InfoQuery::set(
+            GROUP_IQ_NAMESPACE,
+            Jid::new("", Server::Group),
+            Some(NodeContent::Nodes(vec![leave_node])),
+        )
+    }
+
+    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response> {
+        Ok(())
+    }
+}
+
 /// Outlined body for `define_group_participant_iq!` impls, so the generated
 /// types share one instantiation instead of each duplicating it.
 fn build_participant_action_iq(
