@@ -266,7 +266,7 @@ impl Client {
         request.target.require_own()?;
         let to = request.target.chat();
         let id = request.target.id().to_string();
-        let stanza_id = request.options.stanza_id.map(crate::StanzaId::into_string);
+        let stamp = request.options.stamp(&*self.runtime)?;
         if let Some((creator, secret)) = request.encryption {
             if creator.user.is_empty() || !(creator.is_pn() || creator.is_lid()) {
                 return Err(crate::SendError::InvalidRequest(
@@ -280,7 +280,7 @@ impl Client {
                 secret.as_bytes(),
                 Arc::unwrap_or_clone(request.content),
                 Some(creator),
-                stanza_id,
+                stamp,
             ))
             .await;
         }
@@ -293,7 +293,7 @@ impl Client {
             to.clone(),
             id,
             move || Arc::unwrap_or_clone(request.content),
-            stanza_id,
+            stamp,
         )
         .await
     }
@@ -303,10 +303,10 @@ impl Client {
     /// ownership validation. This raw path retains its manual routing contract.
     ///
     /// The returned [`SendResult`](crate::send::SendResult) describes the edit
-    /// itself: `message_id` is the edit stanza's own fresh id (never
-    /// `original_id`, which the server would deduplicate against the original
-    /// and drop), and `message` the protocol message this crate built around
-    /// `new_content`, keyed by `original_id`.
+    /// itself: `message_id` is the edit stanza's own id (a fresh one unless
+    /// `options` names one; never `original_id`, which the server would
+    /// deduplicate against the original and drop), and `message` the protocol
+    /// message this crate built around `new_content`, keyed by `original_id`.
     pub async fn edit_message_raw(
         &self,
         to: impl Into<Jid>,
@@ -315,26 +315,23 @@ impl Client {
         options: crate::EditOptions,
     ) -> Result<crate::SendResult, crate::SendError> {
         let id = crate::MessageId::try_from(original_id.into())?;
-        self.edit_message_inner(
-            to.into(),
-            id.into_string(),
-            move || new_content,
-            options.stanza_id.map(crate::StanzaId::into_string),
-        )
-        .await
+        let stamp = options.stamp(&*self.runtime)?;
+        self.edit_message_inner(to.into(), id.into_string(), move || new_content, stamp)
+            .await
     }
 
     /// Shared edit-send flow for the canonical request and explicit raw path.
-    /// `request_id` borrows the outer stanza id; `None` generates a fresh id.
-    /// Defer unwrapping shared content until routing finishes, while raw callers
-    /// can transfer their owned content without another allocation.
+    /// `stamp` names the outer stanza (a fresh id, the caller's own, or a
+    /// borrowed one) and the time the edit states. Defer unwrapping shared
+    /// content until routing finishes, while raw callers can transfer their
+    /// owned content without another allocation.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.edit", level = "debug", skip_all, fields(to = %to.observe()), err(Debug)))]
     async fn edit_message_inner(
         &self,
         to: Jid,
         original_id: String,
         new_content: impl FnOnce() -> wa::Message,
-        request_id: Option<String>,
+        stamp: crate::send::EditStamp,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
         // WhatsApp Web uses getMeUserLidOrJidForChat(chat, EditMessage) which
         // returns LID for LID-addressing groups and PN otherwise.
@@ -358,22 +355,21 @@ impl Client {
             original_id,
             participant,
             new_content(),
-            self.runtime.wall_time_millis(),
+            stamp.timestamp_ms,
         );
 
-        // Default (`request_id = None`) uses a fresh stanza ID instead of
-        // reusing the original message ID: the original ID is already embedded
-        // in protocolMessage.key.id inside the encrypted payload, and reusing it
-        // as the outer stanza ID makes the server deduplicate against the
-        // original message and silently drop the edit. Callers that intentionally
-        // want to pin the outer stanza id pass it via `request_id`; that id is
-        // borrowed from another message, so id-keyed state (retry cache, outbound
-        // secret) must not be bound to it.
+        // The outer stanza never reuses the original message ID: that ID is
+        // already embedded in protocolMessage.key.id inside the encrypted
+        // payload, and reusing it as the outer stanza ID makes the server
+        // deduplicate against the original message and silently drop the edit.
+        // The edit's own id (fresh, or the caller's) binds id-keyed state (retry
+        // cache, outbound secret) as any message's does; an id a caller
+        // borrowed from another message binds none of it.
         self.send_built_message(
             to,
             edit_container_message,
             crate::types::message::EditAttribute::MessageEdit,
-            request_id,
+            stamp.id,
         )
         .await
     }
@@ -405,7 +401,10 @@ impl Client {
             secret.as_bytes(),
             new_content,
             None,
-            None,
+            crate::send::EditStamp {
+                id: crate::send::BuiltMessageId::Fresh,
+                timestamp_ms: self.runtime.wall_time_millis(),
+            },
         )
         .await
     }
@@ -418,7 +417,7 @@ impl Client {
         message_secret: &[u8],
         new_content: wa::Message,
         original_creator: Option<&Jid>,
-        request_id: Option<String>,
+        stamp: crate::send::EditStamp,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
         use crate::send::SendError;
         // Newsletters/channels are plaintext (no message-secret addon crypto) and the
@@ -464,14 +463,14 @@ impl Client {
             &self_jid.to_string(),
             message_secret,
             new_content,
-            self.runtime.wall_time_millis(),
+            stamp.timestamp_ms,
         )?;
 
         self.send_built_message(
             to,
             envelope,
             crate::types::message::EditAttribute::MessageEdit,
-            request_id,
+            stamp.id,
         )
         .await
     }

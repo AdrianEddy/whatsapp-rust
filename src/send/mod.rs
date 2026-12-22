@@ -537,6 +537,11 @@ pub struct EditOptions {
     ///   client-dependent (the server may dedupe against the outer id), so treat
     ///   the visible outcome as non-guaranteed.
     pub stanza_id: Option<crate::StanzaId>,
+    /// The edit's own id and the time it states, for an edit sent again (see
+    /// [`MutationOptions`]). An edit takes its own id here or borrows another
+    /// message's through [`Self::stanza_id`], never both: setting both is
+    /// [`SendError::InvalidRequest`].
+    pub mutation: MutationOptions,
 }
 
 impl EditOptions {
@@ -546,6 +551,120 @@ impl EditOptions {
         self.stanza_id = Some(stanza_id);
         self
     }
+
+    /// See [`EditOptions::mutation`].
+    #[must_use]
+    pub fn with_mutation(mut self, mutation: MutationOptions) -> Self {
+        self.mutation = mutation;
+        self
+    }
+
+    /// How the edit goes out: its id (a borrowed one, its own, or a fresh one)
+    /// and the time it states.
+    pub(crate) fn stamp(
+        self,
+        runtime: &dyn wacore::runtime::Runtime,
+    ) -> Result<EditStamp, SendError> {
+        let timestamp_ms = self.mutation.timestamp_ms(runtime);
+        let id = match (self.stanza_id, self.mutation.message_id) {
+            (Some(_), Some(_)) => {
+                return Err(SendError::InvalidRequest(
+                    "an edit takes its own message id or a borrowed stanza id, not both".into(),
+                ));
+            }
+            (Some(stanza_id), None) => BuiltMessageId::Borrowed(stanza_id.into_string()),
+            (None, Some(message_id)) => BuiltMessageId::Own(message_id),
+            (None, None) => BuiltMessageId::Fresh,
+        };
+        Ok(EditStamp { id, timestamp_ms })
+    }
+}
+
+/// The id an edit goes out under and the time it states.
+pub(crate) struct EditStamp {
+    pub(crate) id: BuiltMessageId,
+    pub(crate) timestamp_ms: i64,
+}
+
+/// The identity of a message-level mutation that a caller may send again: a
+/// revoke, a pin or an unpin, a reaction, an edit.
+///
+/// Without it the client names each such stanza itself: a fresh id, and for a
+/// pin, a reaction or an edit the time it states (`senderTimestampMs`, an
+/// edit's `timestampMs`) read from its clock. A host that records a mutation
+/// before it sends it and sends it again after a crash or a lost answer would
+/// then send a second mutation. With both given, every send with the same
+/// options is the same message to its recipients: the same id, so they keep
+/// the first copy, and the same protobuf under it (an encrypted edit's or
+/// reaction's once decrypted: its envelope is sealed under a fresh IV each
+/// time). What the client adds around it on the wire is drawn per send too: a
+/// revoke or a plain edit carries a fresh `messageSecret` and `<reporting>`
+/// token (the message brings no secret of its own, and nothing adds onto a
+/// revoke or an edit).
+///
+/// The id also keys the ack check a send leaves behind until the server's ack
+/// arrives, a keepalive sweep expires it or the connection drops. A second
+/// send under the same id before then replaces the first's, so only one of
+/// the two acks is checked, against the second send.
+///
+/// The id is the stanza's own, as a fresh one is: the retry cache, the repair
+/// of a send whose device list was stale and the outbound message secret bind
+/// to it. That is what tells it from [`EditOptions::stanza_id`], an id
+/// borrowed from another message, to which none of them binds.
+///
+/// Start from [`MutationOptions::default`] (a fresh id, the clock's time) and
+/// chain the `with_*` setters; the struct is `#[non_exhaustive]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MutationOptions {
+    /// The stanza's id; `None` generates a fresh one.
+    pub message_id: Option<crate::MessageId>,
+    /// The time the mutation states, in milliseconds since the Unix epoch;
+    /// `None` reads the client's clock. A revoke states no time, so it ignores
+    /// this.
+    pub sender_timestamp_ms: Option<i64>,
+}
+
+impl MutationOptions {
+    /// See [`MutationOptions::message_id`].
+    #[must_use]
+    pub fn with_message_id(mut self, message_id: crate::MessageId) -> Self {
+        self.message_id = Some(message_id);
+        self
+    }
+
+    /// See [`MutationOptions::sender_timestamp_ms`].
+    #[must_use]
+    pub fn with_sender_timestamp_ms(mut self, sender_timestamp_ms: i64) -> Self {
+        self.sender_timestamp_ms = Some(sender_timestamp_ms);
+        self
+    }
+
+    /// The time the mutation states: the caller's, or the client's clock now.
+    pub(crate) fn timestamp_ms(&self, runtime: &dyn wacore::runtime::Runtime) -> i64 {
+        self.sender_timestamp_ms
+            .unwrap_or_else(|| runtime.wall_time_millis())
+    }
+
+    /// The id the mutation goes out under: the caller's own, or a fresh one.
+    pub(crate) fn built_message_id(self) -> BuiltMessageId {
+        match self.message_id {
+            Some(message_id) => BuiltMessageId::Own(message_id),
+            None => BuiltMessageId::Fresh,
+        }
+    }
+}
+
+/// The id a message built by the client goes out under.
+pub(crate) enum BuiltMessageId {
+    /// A fresh id, generated for this send.
+    Fresh,
+    /// The stanza's own id, the caller's ([`MutationOptions::message_id`]):
+    /// id-keyed state binds to it as to a fresh one.
+    Own(crate::MessageId),
+    /// Another message's id ([`EditOptions::stanza_id`]): no id-keyed state
+    /// binds to it.
+    Borrowed(String),
 }
 
 /// The wall-clock second one send operation is stamped with.
@@ -2720,12 +2839,12 @@ impl Client {
         to: Jid,
         message: wa::Message,
         edit: EditAttribute,
-        borrowed_stanza_id: Option<String>,
+        id: BuiltMessageId,
     ) -> impl Future<Output = Result<SendResult, SendError>> + '_ {
         // Own the protobuf outside the coroutine. Edit/revoke callers otherwise
         // retain its inline tree in every enclosing send future.
         let message = std::sync::Arc::new(message);
-        self.send_shared_built_message(to, message, edit, borrowed_stanza_id)
+        self.send_shared_built_message(to, message, edit, id)
     }
 
     async fn send_shared_built_message(
@@ -2733,15 +2852,17 @@ impl Client {
         to: Jid,
         message: std::sync::Arc<wa::Message>,
         edit: EditAttribute,
-        borrowed_stanza_id: Option<String>,
+        id: BuiltMessageId,
     ) -> Result<SendResult, SendError> {
         // Sampled here and lent down, the way `send_message_with_options_inner`
         // does it, so the send still names its message and stamps its instant
         // exactly once.
         let sent_at = SendInstant::from_runtime(&self.runtime);
-        let borrowed_message_id = borrowed_stanza_id.is_some();
-        let request_id = borrowed_stanza_id
-            .unwrap_or_else(|| self.generate_message_id_at(sent_at.unix_secs_u64()));
+        let (request_id, borrowed_message_id) = match id {
+            BuiltMessageId::Fresh => (self.generate_message_id_at(sent_at.unix_secs_u64()), false),
+            BuiltMessageId::Own(id) => (id.into_string(), false),
+            BuiltMessageId::Borrowed(id) => (id, true),
+        };
         let result_to = to.clone();
         let recipient_fanout = self
             .send_message_impl(
@@ -4246,6 +4367,8 @@ pub(crate) fn dm_stanza_to(recipient_bare: &Jid, to: &Jid) -> Jid {
 mod tests {
     mod action_identity_tests;
     mod creation_tests;
+    // WF11: mutations sent again under the caller's id and time.
+    mod mc_mutation_tests;
     // WF26: a 1:1 send stays on the connection it began on.
     mod mc_tests;
     mod message_reference_tests;
@@ -10077,9 +10200,7 @@ mod tests {
                 peer_pn.clone(),
                 "ORIGINAL",
                 wa::Message::text("newer"),
-                EditOptions {
-                    stanza_id: Some(crate::StanzaId::new("BORROWED").unwrap()),
-                },
+                EditOptions::default().with_stanza_id(crate::StanzaId::new("BORROWED").unwrap()),
             )
             .await
             .expect("connected test client should complete the edit");

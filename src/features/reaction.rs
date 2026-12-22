@@ -13,7 +13,7 @@ use wacore_binary::{Jid, JidExt};
 use waproto::whatsapp as wa;
 
 use crate::client::Client;
-use crate::send::{SendError, SendRequest, SendResult};
+use crate::send::{MutationOptions, SendError, SendRequest, SendResult};
 
 impl Client {
     /// React using the message's chat/author scope. Newsletter reactions use
@@ -24,6 +24,20 @@ impl Client {
         target: &crate::MessageRef<'_>,
         emoji: &str,
     ) -> Result<SendResult, SendError> {
+        self.send_reaction_with_options(target, emoji, MutationOptions::default())
+            .await
+    }
+
+    /// [`Client::send_reaction`] under a caller's [`MutationOptions`]: the
+    /// reaction's own id and the time it states, so a reaction sent again is
+    /// the same message. (A Community Announcement Group's encrypted reaction
+    /// carries a fresh IV each time; what it decrypts to is the same.)
+    pub async fn send_reaction_with_options(
+        &self,
+        target: &crate::MessageRef<'_>,
+        emoji: &str,
+        options: MutationOptions,
+    ) -> Result<SendResult, SendError> {
         // Status reactions have supported author fanout; broadcast lists do not.
         if target.chat().is_broadcast_list() {
             return Err(crate::MessageRefError::UnsupportedOrigin.into());
@@ -32,7 +46,8 @@ impl Client {
         if target.chat().is_status_broadcast() && key.participant.is_none() {
             key.participant = Some(self.pn().ok_or(SendError::NotLoggedIn)?.to_non_ad_string());
         }
-        self.send_reaction_raw(target.chat(), key, emoji).await
+        self.send_reaction_raw_with_options(target.chat(), key, emoji, options)
+            .await
     }
 
     /// Explicit raw chat/key interop for DM, group, or status reactions.
@@ -57,13 +72,33 @@ impl Client {
         target_key: wa::MessageKey,
         emoji: &str,
     ) -> Result<SendResult, SendError> {
+        self.send_reaction_raw_with_options(chat, target_key, emoji, MutationOptions::default())
+            .await
+    }
+
+    /// [`Client::send_reaction_raw`] under a caller's [`MutationOptions`]: the
+    /// reaction's own id and the time it states, so a reaction sent again is
+    /// the same message.
+    pub async fn send_reaction_raw_with_options(
+        &self,
+        chat: impl Into<Jid>,
+        target_key: wa::MessageKey,
+        emoji: &str,
+        options: MutationOptions,
+    ) -> Result<SendResult, SendError> {
         let chat = &chat.into();
+        let timestamp_ms = options.timestamp_ms(&*self.runtime);
         let request = if chat.is_group() && self.is_community_announce_group(chat).await? {
             // Secret lookup and encrypted-envelope construction are CAG-only.
             // Keep their frame out of ordinary DM/group reaction futures.
-            Box::pin(self.prepare_enc_reaction(chat, target_key, emoji)).await?
+            Box::pin(self.prepare_enc_reaction(chat, target_key, emoji, timestamp_ms)).await?
         } else {
-            plain_reaction_request(chat, target_key, emoji, self.runtime.wall_time_millis())
+            plain_reaction_request(chat, target_key, emoji, timestamp_ms)
+        };
+        let request = match options.message_id {
+            // The reaction's own id, bound as a fresh one would be.
+            Some(message_id) => request.with_message_id(message_id),
+            None => request,
         };
         self.send(request).await
     }
@@ -102,6 +137,7 @@ impl Client {
         chat: &Jid,
         mut target_key: wa::MessageKey,
         emoji: &str,
+        timestamp_ms: i64,
     ) -> Result<SendRequest, SendError> {
         let (author, secret) = self
             .resolve_outgoing_addon_parent(chat, &target_key)
@@ -121,7 +157,7 @@ impl Client {
 
         let (enc_payload, iv) = wacore::reaction::encrypt_reaction_with_secret(
             emoji,
-            self.runtime.wall_time_millis(),
+            timestamp_ms,
             &secret,
             &target_id,
             &author.to_non_ad_string(),

@@ -31,6 +31,18 @@ impl Client {
         &self,
         target: &crate::MessageRef<'_>,
     ) -> Result<SendResult, SendError> {
+        self.revoke_message_with_options(target, MutationOptions::default())
+            .await
+    }
+
+    /// [`Client::revoke_message`] under a caller's [`MutationOptions`]: the
+    /// revoke's own id, so a revoke sent again is the same message (a revoke
+    /// states no time).
+    pub async fn revoke_message_with_options(
+        &self,
+        target: &crate::MessageRef<'_>,
+        options: MutationOptions,
+    ) -> Result<SendResult, SendError> {
         target.require_chat_operation()?;
         let kind = if target.from_me() {
             RevokeType::Sender
@@ -45,8 +57,13 @@ impl Client {
                     .clone(),
             }
         };
-        self.revoke_message_raw(target.chat(), target.id().as_str(), kind)
-            .await
+        self.revoke_message_inner(
+            target.chat().clone(),
+            target.id().to_string(),
+            kind,
+            options,
+        )
+        .await
     }
 
     /// Keep/unkeep the addressed message. Use [`Client::keep_message_raw`]
@@ -71,11 +88,24 @@ impl Client {
         target: &crate::MessageRef<'_>,
         duration: PinDuration,
     ) -> Result<SendResult, SendError> {
+        self.pin_message_with_options(target, duration, MutationOptions::default())
+            .await
+    }
+
+    /// [`Client::pin_message`] under a caller's [`MutationOptions`]: the pin's
+    /// own id and the time it states, so a pin sent again is the same message.
+    pub async fn pin_message_with_options(
+        &self,
+        target: &crate::MessageRef<'_>,
+        duration: PinDuration,
+        options: MutationOptions,
+    ) -> Result<SendResult, SendError> {
         target.require_chat_operation()?;
-        self.pin_message_raw(
+        self.pin_message_raw_with_options(
             target.chat(),
             self.message_ref_addon_key(target).await?,
             duration,
+            options,
         )
         .await
     }
@@ -85,9 +115,25 @@ impl Client {
         &self,
         target: &crate::MessageRef<'_>,
     ) -> Result<SendResult, SendError> {
-        target.require_chat_operation()?;
-        self.unpin_message_raw(target.chat(), self.message_ref_addon_key(target).await?)
+        self.unpin_message_with_options(target, MutationOptions::default())
             .await
+    }
+
+    /// [`Client::unpin_message`] under a caller's [`MutationOptions`]: the
+    /// unpin's own id and the time it states, so an unpin sent again is the
+    /// same message.
+    pub async fn unpin_message_with_options(
+        &self,
+        target: &crate::MessageRef<'_>,
+        options: MutationOptions,
+    ) -> Result<SendResult, SendError> {
+        target.require_chat_operation()?;
+        self.unpin_message_raw_with_options(
+            target.chat(),
+            self.message_ref_addon_key(target).await?,
+            options,
+        )
+        .await
     }
 
     /// Explicit raw addressing and revoke scope for advanced hosts.
@@ -110,7 +156,25 @@ impl Client {
         message_id: impl Into<String>,
         revoke_type: RevokeType,
     ) -> Result<SendResult, SendError> {
-        self.revoke_message_inner(to.into(), message_id.into(), revoke_type)
+        self.revoke_message_raw_with_options(
+            to,
+            message_id,
+            revoke_type,
+            MutationOptions::default(),
+        )
+        .await
+    }
+
+    /// [`Client::revoke_message_raw`] under a caller's [`MutationOptions`]:
+    /// the revoke's own id, so a revoke sent again is the same message.
+    pub async fn revoke_message_raw_with_options(
+        &self,
+        to: impl Into<Jid>,
+        message_id: impl Into<String>,
+        revoke_type: RevokeType,
+        options: MutationOptions,
+    ) -> Result<SendResult, SendError> {
+        self.revoke_message_inner(to.into(), message_id.into(), revoke_type, options)
             .await
     }
 
@@ -120,6 +184,7 @@ impl Client {
         to: Jid,
         message_id: String,
         revoke_type: RevokeType,
+        options: MutationOptions,
     ) -> Result<SendResult, SendError> {
         self.require_pn().map_err(SendError::from_anyhow)?;
 
@@ -149,13 +214,13 @@ impl Client {
 
         let revoke_message = build_revoke_message(&to, from_me, message_id, participant);
 
-        // The revoke message stanza needs a NEW unique ID, not the message ID being revoked
-        // The message_id being revoked is already in protocolMessage.key.id
-        // Passing None generates a fresh stanza ID
+        // The revoke message stanza needs an id of its own, not the message ID
+        // being revoked, which is already in protocolMessage.key.id: the
+        // caller's (`MutationOptions::message_id`) or a fresh one.
         //
         // A revoke is an ordinary group message: the sender key goes only to devices
         // that do not have it yet, like every other send.
-        self.send_built_message(to, revoke_message, edit_attr, None)
+        self.send_built_message(to, revoke_message, edit_attr, options.built_message_id())
             .await
     }
 
@@ -191,11 +256,26 @@ impl Client {
         key: wa::MessageKey,
         duration: PinDuration,
     ) -> Result<SendResult, SendError> {
+        self.pin_message_raw_with_options(chat, key, duration, MutationOptions::default())
+            .await
+    }
+
+    /// [`Client::pin_message_raw`] under a caller's [`MutationOptions`]: the
+    /// pin's own id and the time it states, so a pin sent again is the same
+    /// message.
+    pub async fn pin_message_raw_with_options(
+        &self,
+        chat: impl Into<Jid>,
+        key: wa::MessageKey,
+        duration: PinDuration,
+        options: MutationOptions,
+    ) -> Result<SendResult, SendError> {
         self.send_pin(
             chat.into(),
             key,
             wa::message::pin_in_chat_message::Type::PinForAll,
             duration.as_secs(),
+            options,
         )
         .await
     }
@@ -207,11 +287,25 @@ impl Client {
         chat: impl Into<Jid>,
         key: wa::MessageKey,
     ) -> Result<SendResult, SendError> {
+        self.unpin_message_raw_with_options(chat, key, MutationOptions::default())
+            .await
+    }
+
+    /// [`Client::unpin_message_raw`] under a caller's [`MutationOptions`]: the
+    /// unpin's own id and the time it states, so an unpin sent again is the
+    /// same message.
+    pub async fn unpin_message_raw_with_options(
+        &self,
+        chat: impl Into<Jid>,
+        key: wa::MessageKey,
+        options: MutationOptions,
+    ) -> Result<SendResult, SendError> {
         self.send_pin(
             chat.into(),
             key,
             wa::message::pin_in_chat_message::Type::UnpinForAll,
             0,
+            options,
         )
         .await
     }
@@ -223,6 +317,7 @@ impl Client {
         key: wa::MessageKey,
         pin_type: wa::message::pin_in_chat_message::Type,
         duration_secs: u32,
+        options: MutationOptions,
     ) -> Result<SendResult, SendError> {
         let message = {
             let mut proto = wa::Message::default();
@@ -230,7 +325,7 @@ impl Client {
                 let mut proto = wa::message::PinInChatMessage::default();
                 proto.key = buffa::MessageField::some(key);
                 proto.r#type = Some(pin_type);
-                proto.sender_timestamp_ms = Some(self.runtime.wall_time_millis());
+                proto.sender_timestamp_ms = Some(options.timestamp_ms(&*self.runtime));
                 proto
             });
             proto.message_context_info = buffa::MessageField::some({
@@ -241,7 +336,12 @@ impl Client {
             proto
         };
 
-        self.send_built_message(chat, message, EditAttribute::PinInChat, None)
-            .await
+        self.send_built_message(
+            chat,
+            message,
+            EditAttribute::PinInChat,
+            options.built_message_id(),
+        )
+        .await
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use waproto::whatsapp as wa;
 
 use super::{EditOptions, SendOptions};
-use crate::{Jid, MessageRef, MessageSecret};
+use crate::{Jid, MessageId, MessageRef, MessageSecret};
 
 /// Canonical input to [`crate::Client::send`].
 ///
@@ -48,6 +48,13 @@ impl SendRequest {
     /// Replace the default send options.
     pub fn with_options(mut self, options: SendOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Name the stanza `message_id`, leaving every other option as it is
+    /// (unlike [`Self::with_options`], which replaces them all).
+    pub(crate) fn with_message_id(mut self, message_id: MessageId) -> Self {
+        self.options.message_id = Some(message_id);
         self
     }
 }
