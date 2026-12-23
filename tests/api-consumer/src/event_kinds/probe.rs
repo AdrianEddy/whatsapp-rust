@@ -83,7 +83,8 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | FavoritesUpdate
         | StatusPrivacyUpdate
         | ReachoutTimelockUpdate
-        | UnarchiveChatsSettingUpdate => Some(false),
+        | UnarchiveChatsSettingUpdate
+        | AbPropsUpdated => Some(false),
         _ => None,
     }
 }

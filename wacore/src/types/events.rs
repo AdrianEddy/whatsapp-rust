@@ -1,4 +1,5 @@
 use crate::stanza::BusinessSubscription;
+use crate::store::ab_props::AbPropsSnapshot;
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
 use crate::types::message::MessageInfo;
 use crate::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
@@ -322,6 +323,7 @@ pub enum EventKind {
     CallLogHistory,
     UnarchiveChatsSettingUpdate,
     LabelSublistUpdate,
+    AbPropsUpdated,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -1319,6 +1321,9 @@ pub enum Event {
 
     /// A chat's sublist entry was upserted or removed (`label_sublist`).
     LabelSublistUpdate(LabelSublistUpdate),
+
+    /// The server's A/B props were fetched and applied.
+    AbPropsUpdated(AbPropsUpdated),
 }
 
 /// Payload for [`Event::PairPasskeyRequest`].
@@ -1358,6 +1363,19 @@ pub struct MexNotification {
     pub stanza_id: Option<String>,
     pub offline: Option<String>,
     pub payload: serde_json::Value,
+}
+
+/// Payload for [`Event::AbPropsUpdated`].
+///
+/// Emitted once per fetch of the account's A/B props whose response the client
+/// applied, a delta that changed nothing included. A fetch that failed, and a
+/// response that outlived its connection, change nothing and emit nothing.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct AbPropsUpdated {
+    /// Every prop the client keeps, as this response left them. A later fetch
+    /// does not change it.
+    pub props: AbPropsSnapshot,
 }
 
 /// The same concrete state returned by the typed account reachout query.
@@ -1440,6 +1458,7 @@ impl Event {
             Event::CallLogHistory(_) => EventKind::CallLogHistory,
             Event::UnarchiveChatsSettingUpdate(_) => EventKind::UnarchiveChatsSettingUpdate,
             Event::LabelSublistUpdate(_) => EventKind::LabelSublistUpdate,
+            Event::AbPropsUpdated(_) => EventKind::AbPropsUpdated,
             Event::ClientExpirationChanged(_) => EventKind::ClientExpirationChanged,
             Event::OfflineSyncInterrupted(_) => EventKind::OfflineSyncInterrupted,
             Event::LockChatUpdate(_) => EventKind::LockChatUpdate,
@@ -3252,12 +3271,13 @@ mod tests {
         assert_eq!(EventKind::CallLogHistory as u8, 77);
         assert_eq!(EventKind::UnarchiveChatsSettingUpdate as u8, 78);
         assert_eq!(EventKind::LabelSublistUpdate as u8, 79);
+        assert_eq!(EventKind::AbPropsUpdated as u8, 80);
     }
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 80);
-        assert_eq!(EventKind::ALL.last(), Some(&EventKind::LabelSublistUpdate));
+        assert_eq!(EventKind::ALL.len(), 81);
+        assert_eq!(EventKind::ALL.last(), Some(&EventKind::AbPropsUpdated));
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);

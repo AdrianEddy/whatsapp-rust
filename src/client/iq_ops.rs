@@ -53,6 +53,17 @@ impl Client {
             );
         }
 
+        // Ahead of the apply it belongs to, so that nothing awaits between that
+        // and its event. A response the apply discards is ignored here too.
+        self.ab_props
+            .refresh_every(
+                generation,
+                response
+                    .refresh
+                    .map(|secs| Duration::from_secs(secs.into())),
+                self.runtime.monotonic_time(),
+            )
+            .await;
         let Some(accepted) = self
             .ab_props
             .apply_props_for_generation(
@@ -65,10 +76,16 @@ impl Client {
             debug!("Discarding stale props response from connection generation {generation}");
             return Ok(());
         };
-        self.latch_lid_migrated_observation(
-            accepted.is_enabled(wacore::iq::abprops::web::LID_ONE_ON_ONE_MIGRATION_ENABLED),
-        )
-        .await;
+        let lid_migrated =
+            accepted.is_enabled(wacore::iq::abprops::web::LID_ONE_ON_ONE_MIGRATION_ENABLED);
+        // Before the writes below: waiting on them, an older response's event
+        // could follow a newer one's and hand its reader the older props last.
+        self.core.event_bus.dispatch(Event::AbPropsUpdated(
+            crate::types::events::AbPropsUpdated::builder()
+                .props(accepted)
+                .build(),
+        ));
+        self.latch_lid_migrated_observation(lid_migrated).await;
 
         if let Some(new_hash) = response.hash {
             self.persistence_manager
@@ -250,6 +267,9 @@ fn build_ephemeral_setting_message(duration: u32, now_secs: i64) -> waproto::wha
         proto_
     }
 }
+
+#[cfg(test)]
+mod mc_tests;
 
 #[cfg(test)]
 mod tests {

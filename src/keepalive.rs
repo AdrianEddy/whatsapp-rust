@@ -295,6 +295,16 @@ impl Client {
                     if due.engine {
                         self.spawn_engine_maintenance();
                     }
+                    // On the tick rather than a timer of its own: a refresh can
+                    // be a tick late, and the tick bounds how often a server can
+                    // make the client ask.
+                    if self.ab_props_fetch_enabled()
+                        && self
+                            .ab_props
+                            .take_due_refresh(generation, self.runtime.monotonic_time())
+                    {
+                        self.spawn_ab_props_refresh(generation);
+                    }
 
                     // Same reason as the retention sweep above: driven by the
                     // tick rather than by send_keepalive, because a connection
@@ -604,6 +614,26 @@ impl Client {
                     Client::log_engine_maintenance_error(identity, &e);
                     #[cfg(not(feature = "tracing"))]
                     log::warn!(target: "Client/Keepalive", "Storage maintenance error: {e}");
+                }
+            }))
+            .detach();
+    }
+
+    /// Fetch the A/B props again on a connection that outlasted the refresh
+    /// interval the server stated with them. The connect-time fetch
+    /// (`client/node_io.rs`) covers every shorter one.
+    fn spawn_ab_props_refresh(self: &Arc<Self>, generation: u64) {
+        let client = Arc::clone(self);
+        self.runtime
+            .spawn(Box::pin(async move {
+                // A connection that replaced this one meanwhile fetches its own.
+                if client.connection_generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                if let Err(e) = client.fetch_props().await
+                    && !client.is_shutting_down()
+                {
+                    client_log!(client, warn, target: "Client/Keepalive", "A/B props refresh failed: {e:?}");
                 }
             }))
             .detach();

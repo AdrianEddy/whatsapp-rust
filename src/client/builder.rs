@@ -645,7 +645,8 @@ impl ClientBuilder {
     }
 
     /// Whether to fetch the server's A/B props catalog on connect, as WA Web
-    /// does. On by default.
+    /// does, and again on a connection that outlasts the refresh interval the
+    /// server states with it. On by default.
     ///
     /// The catalog is the largest frame of an ordinary login (a few thousand
     /// props, ~30 KB compressed) and the client keeps a couple of dozen of
@@ -667,9 +668,11 @@ impl ClientBuilder {
 
     /// A/B props to keep from the server's catalog, on top of the ones the
     /// library reads itself, so the application can read them with
-    /// [`Client::ab_prop_enabled`]. The client discards every prop it does not
-    /// watch while the catalog streams in, so the set is fixed here, before
-    /// the first fetch. Accumulates across calls.
+    /// [`Client::ab_prop_enabled`], or all at once from each
+    /// [`Event::AbPropsUpdated`](crate::types::events::Event::AbPropsUpdated).
+    /// The client discards every prop it does not watch while the catalog
+    /// streams in, so the set is fixed here, before the first fetch.
+    /// Accumulates across calls.
     pub fn with_watched_ab_props(mut self, props: impl IntoIterator<Item = AbProp>) -> Self {
         self.options.watched_ab_props.extend(props);
         self

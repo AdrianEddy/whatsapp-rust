@@ -4,17 +4,21 @@
 //! are discarded during parsing, avoiding heap allocation for the thousands of
 //! server props we never query.
 //!
-//! Not persisted — props are fetched on every connect.
+//! Not persisted — props are fetched on every connect, and again on a connection
+//! that outlasts the refresh interval the server states with them.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use async_lock::RwLock;
+use serde::Serialize;
 use wacore_binary::CompactString;
 
 use crate::iq::abprops::{AbDefault, AbProp};
 use crate::iq::props::WATCHED;
+use crate::time::Instant;
 
 /// In-memory cache of AB experiment properties, populated on connect.
 /// Only materializes props whose code is in the interest set.
@@ -31,10 +35,18 @@ struct PropsState {
     seeded: bool,
     generation: u64,
     applied_in_generation: bool,
+    /// Unset until a response of this generation states an interval.
+    refresh: Option<Refresh>,
+}
+
+/// When the props are to be fetched again on the connection they came on.
+struct Refresh {
+    every: Duration,
+    at: Instant,
 }
 
 /// Consistent view of cached props and connection-generation readiness.
-#[derive(Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AbPropsSnapshot {
     props: HashMap<u32, CompactString>,
     seeded: bool,
@@ -50,6 +62,13 @@ impl AbPropsSnapshot {
     /// True after any accepted response has applied in the current connection.
     pub fn applied_in_generation(&self) -> bool {
         self.applied_in_generation
+    }
+
+    /// The server's value for `prop` as it was sent, or `None` when this
+    /// snapshot holds none: the prop is not watched, props had not been fetched
+    /// yet, or the server did not send it. Substitutes no default.
+    pub fn get(&self, prop: AbProp) -> Option<&str> {
+        self.props.get(&prop.code).map(CompactString::as_str)
     }
 
     /// Read a boolean prop with the registry default as fallback.
@@ -135,6 +154,42 @@ impl AbPropsCache {
         let mut state = self.state.write().await;
         state.generation = generation;
         state.applied_in_generation = false;
+        state.refresh = None;
+    }
+
+    /// Record the refresh interval stated by a response to `generation`'s
+    /// fetch, counted from `now`. `None` and zero leave the next fetch to the
+    /// next connect. Ignored once the generation was replaced, as
+    /// [`apply_props_for_generation`](Self::apply_props_for_generation)
+    /// ignores that response.
+    pub async fn refresh_every(&self, generation: u64, every: Option<Duration>, now: Instant) {
+        let mut state = self.state.write().await;
+        if state.generation == generation {
+            state.refresh = every.filter(|every| !every.is_zero()).map(|every| Refresh {
+                every,
+                at: now + every,
+            });
+        }
+    }
+
+    /// Whether `generation`'s props are due the refresh their last response
+    /// stated. True once per interval, so a refresh that fails is tried again
+    /// an interval later. Never waits: while the state is locked elsewhere the
+    /// answer is `false`, and the next call finds the refresh still due.
+    pub fn take_due_refresh(&self, generation: u64, now: Instant) -> bool {
+        let Some(mut state) = self.state.try_write() else {
+            return false;
+        };
+        if state.generation != generation {
+            return false;
+        }
+        match &mut state.refresh {
+            Some(refresh) if refresh.at <= now => {
+                refresh.at = now + refresh.every;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The codes a fetch has to keep: a snapshot of the interest set, taken at
@@ -293,6 +348,9 @@ impl Default for AbPropsCache {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod mc_tests;
 
 #[cfg(test)]
 mod tests {
